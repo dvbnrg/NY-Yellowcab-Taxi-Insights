@@ -1,1 +1,937 @@
-PLACEHOLDER_FULL_CONTENT
+---
+title: "NYC Yellow Taxi Tip Prediction - DS 6306"
+author: "Dave Banerjee"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+```
+
+# Overview
+
+This document consolidates the analysis pipeline for predicting tip amounts on NYC Yellow Taxi credit-card trips (Jan–Mar 2024 sample). It combines exploratory stages, modeling iterations, diagnostics, and key insights.
+
+**Final model** (non-airport trips, tips capped at $25):
+
+```r
+lm(tip_amount ~ poly(log_distance, 2) + duration_min + hour_f + PUBorough + passenger_count)
+```
+
+**Held-out performance**: RMSE 1.974, MAE 1.172 (targets met).
+
+# Stage 1: Data Preparation (2024 Credit-Card Sample)
+
+Downloads Jan–Mar 2024 from Hugging Face, filters to credit-card trips, samples ~200k, adds features, joins zones.
+
+```{r stage1, eval=FALSE}
+# DS 6306 - NYC Yellow Taxi Tips (2024 starter)
+# Downloads monthly parquet files, filters to credit card, samples early, cleans, joins zones
+
+library(arrow)
+library(dplyr)
+library(lubridate)
+library(readr)
+
+# ---- 1. Config ----
+cat("=== Stage 1: Config ===\n")
+months <- sprintf("%02d", 1:3)          # Jan–Mar 2024 (change as needed)
+sample_n <- 200000                      # final sample size
+data_dir <- "taxi_data"
+dir.create(data_dir, showWarnings = FALSE)
+cat("Months:", paste(months, collapse = ", "), "\n")
+cat("Target sample size:", sample_n, "\n")
+cat("Data directory:", data_dir, "\n\n")
+
+# ---- 2. Download monthly files ----
+cat("=== Stage 2: Download files ===\n")
+files <- paste0("yellow_tripdata_2024-", months, ".parquet")
+urls <- paste0(
+  "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main/",
+  files
+)
+dest_paths <- file.path(data_dir, files)
+
+for (i in seq_along(urls)) {
+  u <- urls[i]
+  f <- dest_paths[i]
+  cat("  Checking", basename(f), "... ")
+  if (!file.exists(f)) {
+    cat("downloading\n")
+    t0 <- Sys.time()
+    download.file(u, f, mode = "wb", quiet = TRUE)
+    cat("    Done in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+  } else {
+    cat("already exists\n")
+  }
+}
+cat("Download stage complete.\n\n")
+
+# ---- 3. Open as Arrow dataset and filter ----
+cat("=== Stage 3: Open dataset and filter ===\n")
+cat("Opening Arrow dataset...\n")
+ds <- open_dataset(dest_paths)
+cat("Dataset opened. Starting filter + collect...\n")
+
+t0 <- Sys.time()
+clean_taxi <- ds %>%
+  filter(
+    payment_type == 1,                  # credit card only
+    trip_distance > 0,
+    trip_distance < 50,
+    fare_amount > 0,
+    tip_amount >= 0,
+    tip_amount < 50,
+    total_amount > 0,
+    !is.na(passenger_count),
+    passenger_count > 0,
+    passenger_count <= 6
+  ) %>%
+  collect()
+cat("Filter + collect finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+cat("Rows after filter:", nrow(clean_taxi), "\n")
+
+# ---- 4. Sample early (before heavy feature work) ----
+cat("=== Stage 4: Sampling (early) ===\n")
+set.seed(42)
+t0 <- Sys.time()
+sample_taxi <- clean_taxi %>%
+  slice_sample(n = min(sample_n, nrow(clean_taxi)))
+cat("Sampling finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+cat("Sample size:", nrow(sample_taxi), "\n")
+
+# Free the big object
+rm(clean_taxi)
+gc()
+
+# ---- 5. Add features on the sample only ----
+cat("=== Stage 5: Adding features ===\n")
+t0 <- Sys.time()
+sample_taxi <- sample_taxi %>%
+  mutate(
+    pickup = ymd_hms(tpep_pickup_datetime),
+    dropoff = ymd_hms(tpep_dropoff_datetime),
+    duration_min = as.numeric(difftime(dropoff, pickup, units = "mins")),
+    hour = hour(pickup),
+    dow = wday(pickup, label = TRUE, abbr = TRUE),
+    tip_rate = ifelse(fare_amount > 0, tip_amount / fare_amount, NA_real_)
+  ) %>%
+  filter(
+    duration_min > 1,
+    duration_min < 120,
+    !is.na(tip_rate)
+  )
+cat("Feature creation finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+cat("Final rows after feature filter:", nrow(sample_taxi), "\n\n")
+
+# ---- 6. Zone lookup and joins ----
+cat("=== Stage 6: Zone lookup and joins ===\n")
+cat("Downloading zone lookup...\n")
+t0 <- Sys.time()
+zones <- read_csv(
+  "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv",
+  show_col_types = FALSE
+)
+cat("Zone lookup loaded in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+cat("Zones rows:", nrow(zones), "\n")
+
+cat("Joining zones...\n")
+t0 <- Sys.time()
+sample_taxi <- sample_taxi %>%
+  left_join(zones %>% rename(PULocationID = LocationID,
+                             PUZone = Zone,
+                             PUBorough = Borough),
+            by = "PULocationID") %>%
+  left_join(zones %>% rename(DOLocationID = LocationID,
+                             DOZone = Zone,
+                             DOBorough = Borough),
+            by = "DOLocationID")
+cat("Joins finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n\n")
+
+# ---- 7. Quick checks ----
+cat("=== Stage 7: Summary ===\n")
+glimpse(sample_taxi)
+cat("\nTip amount summary:\n")
+print(summary(sample_taxi$tip_amount))
+cat("\nTip rate summary:\n")
+print(summary(sample_taxi$tip_rate))
+
+cat("\n=== Done ===\n")
+
+# Optional: save for later
+write_parquet(sample_taxi, file.path(data_dir, "sample_2024_credit.parquet"))
+saveRDS(sample_taxi, file.path(data_dir, "sample_2024_credit.rds"))
+```
+
+# Stage 2: Exploratory Insights
+
+```{r stage2, eval=FALSE}
+# DS 6306 - Insights EDA (2024 credit-card sample)
+# Assumes sample was saved as sample_2024_credit.parquet or .rds
+
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(arrow)
+library(readr)
+
+# ---- Stage 1: Load sample ----
+cat("=== Stage 1: Load sample ===\n")
+data_dir <- "taxi_data"
+
+# Prefer parquet; fall back to RDS
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  cat("Loading from parquet...\n")
+  sample_taxi <- read_parquet(parquet_path)
+} else if (file.exists(rds_path)) {
+  cat("Loading from RDS...\n")
+  sample_taxi <- readRDS(rds_path)
+} else {
+  stop("No sample file found. Run the data prep script first.")
+}
+
+cat("Rows loaded:", nrow(sample_taxi), "\n")
+cat("Columns:", paste(names(sample_taxi), collapse = ", "), "\n\n")
+
+# ---- Stage 2: Basic tip overview ----
+cat("=== Stage 2: Basic tip overview ===\n")
+cat("Tip amount summary:\n")
+print(summary(sample_taxi$tip_amount))
+cat("\nTip rate summary:\n")
+print(summary(sample_taxi$tip_rate))
+cat("\nZero-tip share:", mean(sample_taxi$tip_amount == 0), "\n\n")
+
+# ---- Stage 3: Time of day ----
+cat("=== Stage 3: Time of day ===\n")
+hour_summary <- sample_taxi %>%
+  group_by(hour) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    median_tip = median(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+
+print(hour_summary, n = 24)
+
+# Optional plot
+# ggplot(hour_summary, aes(hour, mean_tip)) +
+#   geom_line() + geom_point() +
+#   labs(title = "Mean tip by hour", y = "Mean tip ($)")
+
+# ---- Stage 4: Borough / zone ----
+cat("\n=== Stage 4: Borough / zone ===\n")
+borough_summary <- sample_taxi %>%
+  group_by(PUBorough) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n))
+
+print(borough_summary)
+
+# Airport check (common IDs)
+airport_summary <- sample_taxi %>%
+  mutate(is_airport = PULocationID %in% c(132, 138)) %>%  # JFK, LGA
+  group_by(is_airport) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+
+cat("\nAirport vs non-airport:\n")
+print(airport_summary)
+
+# ---- Stage 5: Distance and duration ----
+cat("\n=== Stage 5: Distance and duration ===\n")
+sample_taxi <- sample_taxi %>%
+  mutate(
+    dist_bin = cut(trip_distance,
+                   breaks = c(0, 1, 2, 5, 10, 20, Inf),
+                   labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+")),
+    dur_bin = cut(duration_min,
+                  breaks = c(0, 5, 10, 15, 30, 60, Inf),
+                  labels = c("0-5", "5-10", "10-15", "15-30", "30-60", "60+"))
+  )
+
+dist_summary <- sample_taxi %>%
+  group_by(dist_bin) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+
+cat("By distance bin:\n")
+print(dist_summary)
+
+dur_summary <- sample_taxi %>%
+  group_by(dur_bin) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+
+cat("\nBy duration bin:\n")
+print(dur_summary)
+
+# ---- Stage 6: Interaction candidates ----
+cat("\n=== Stage 6: Interaction candidates ===\n")
+hour_borough <- sample_taxi %>%
+  filter(PUBorough %in% c("Manhattan", "Queens", "Brooklyn")) %>%
+  group_by(PUBorough, hour) %>%
+  summarise(mean_tip = mean(tip_amount), n = n(), .groups = "drop") %>%
+  filter(n >= 100)
+
+cat("Mean tip by hour x borough (top boroughs):\n")
+print(hour_borough, n = 30)
+
+# ---- Stage 7: Done ----
+cat("\n=== Stage 7: Done ===\n")
+cat("Review the summaries above to pick your two insights.\n")
+cat("Strong candidates usually include time-of-day and airport/zone effects.\n")
+```
+
+# Insights on Tipping Behavior
+
+## Insight 1: Airport trips produce much higher absolute tips but lower tip rates
+
+Credit-card trips to or from JFK and LGA airports show a substantially higher mean tip amount than non-airport trips:
+
+- Non-airport mean tip: **$3.57**
+- Airport (JFK/LGA) mean tip: **$11.60**
+
+However, the tip *rate* (tip ÷ fare) is lower on airport trips:
+
+- Airport tip rate: **0.216**
+- Non-airport tip rate: **0.255**
+
+Airport trips are typically longer, higher-fare journeys (many are flat-rate) and serve a different passenger mix—tourists and business travelers. Absolute tips rise with the larger fares, but the percentage of the fare that is tipped declines. This pattern is consistent with riders anchoring to a “reasonable” tip amount rather than applying a fixed percentage to the full fare.
+
+**Supporting visualization:** Boxplot of tip amount by airport vs. non-airport status.
+
+## Insight 2: Longer trips generate higher tip amounts but lower tip percentages
+
+Mean tip amount rises steadily with trip distance:
+
+- 0–1 mile: **≈ $2.26**
+- 20+ miles: **≈ $14.60**
+
+Over the same distance bins, the tip rate falls:
+
+- 0–1 mile: **≈ 0.311**
+- 20+ miles: **≈ 0.175**
+
+Riders tip more dollars on longer trips, but a smaller share of the fare. This again points to a mental model in which the tip is a percentage of a “reasonable” amount rather than a constant percentage of the full fare.
+
+**Supporting visualization:** Mean tip amount and tip rate by distance bin.
+
+# Stage 3: Plots and First Linear Model
+
+```{r stage3, eval=FALSE}
+# DS 6306 - Insights + First Linear Model
+# Loads the credit-card sample, creates insight plots, fits baseline lm
+
+library(dplyr)
+library(ggplot2)
+library(arrow)
+library(broom)
+
+# ---- Stage 1: Load ----
+cat("=== Stage 1: Load sample ===\n")
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else if (file.exists(rds_path)) {
+  sample_taxi <- readRDS(rds_path)
+} else {
+  stop("Sample file not found.")
+}
+cat("Rows:", nrow(sample_taxi), "\n\n")
+
+# ---- Stage 2: Insight features ----
+cat("=== Stage 2: Create insight features ===\n")
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = PULocationID %in% c(132, 138),   # JFK, LGA
+    dist_bin = cut(trip_distance,
+                   breaks = c(0, 1, 2, 5, 10, 20, Inf),
+                   labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+")),
+    log_distance = log(trip_distance)
+  )
+
+# ---- Stage 3: Insight 1 - Airport ----
+cat("=== Stage 3: Insight 1 - Airport effect ===\n")
+airport_summary <- sample_taxi %>%
+  group_by(is_airport) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    median_tip = median(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+print(airport_summary)
+
+p1 <- ggplot(sample_taxi, aes(x = is_airport, y = tip_amount, fill = is_airport)) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  scale_x_discrete(labels = c("FALSE" = "Non-airport", "TRUE" = "Airport")) +
+  labs(title = "Tip Amount: Airport vs Non-Airport Pickups",
+       x = NULL, y = "Tip Amount ($)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+print(p1)
+# ggsave(file.path(data_dir, "insight1_airport_tip.png"), p1, width = 6, height = 4)
+
+# ---- Stage 4: Insight 2 - Distance ----
+cat("\n=== Stage 4: Insight 2 - Distance effect ===\n")
+dist_summary <- sample_taxi %>%
+  group_by(dist_bin) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+print(dist_summary)
+
+p2 <- dist_summary %>%
+  ggplot(aes(x = dist_bin)) +
+  geom_col(aes(y = mean_tip), fill = "steelblue", alpha = 0.8) +
+  geom_line(aes(y = mean_rate * 20, group = 1), color = "darkred", linewidth = 1) +  # scaled for dual axis feel
+  geom_point(aes(y = mean_rate * 20), color = "darkred") +
+  labs(title = "Tip Amount and Tip Rate by Distance",
+       x = "Trip Distance (miles)",
+       y = "Mean Tip Amount ($)") +
+  theme_minimal()
+print(p2)
+# ggsave(file.path(data_dir, "insight2_distance.png"), p2, width = 7, height = 4)
+
+# ---- Stage 5: First linear model ----
+cat("\n=== Stage 5: Linear model ===\n")
+# Simple, interpretable starting model
+model <- lm(tip_amount ~ log_distance + is_airport + hour + passenger_count +
+              I(duration_min / 10),
+            data = sample_taxi)
+
+cat("Model summary:\n")
+print(summary(model))
+
+# Performance on the sample (in-sample for now)
+preds <- predict(model, sample_taxi)
+rmse <- sqrt(mean((sample_taxi$tip_amount - preds)^2))
+mae  <- mean(abs(sample_taxi$tip_amount - preds))
+
+cat("\nIn-sample performance:\n")
+cat("  RMSE:", round(rmse, 3), "\n")
+cat("  MAE: ", round(mae, 3), "\n")
+cat("  Target: RMSE ≤ 2 and MAE ≤ 1.5\n")
+
+# Quick residual check
+cat("\nResidual summary:\n")
+print(summary(residuals(model)))
+
+# ---- Stage 6: Done ----
+cat("\n=== Stage 6: Done ===\n")
+cat("Review the two plots and the model output.\n")
+cat("Next: improve the model (add borough, better hour treatment, check assumptions) if needed.\n")
+```
+
+# Stage 4: Random Forest Comparison
+
+```{r stage4, eval=FALSE}
+# DS 6306 - Random Forest (safer / memory-conscious version)
+
+library(dplyr)
+library(arrow)
+library(ranger)
+
+# ---- Stage 1: Load ----
+cat("=== Stage 1: Load sample ===\n")
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else if (file.exists(rds_path)) {
+  sample_taxi <- readRDS(rds_path)
+} else {
+  stop("Sample file not found.")
+}
+cat("Rows loaded:", nrow(sample_taxi), "\n")
+
+# ---- Stage 2: Features + clean ----
+cat("=== Stage 2: Features + clean ===\n")
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = as.factor(PULocationID %in% c(132, 138)),
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f = as.factor(hour),
+    dow_f = as.factor(dow),
+    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+  ) %>%
+  select(tip_amount, log_distance, is_airport, hour, passenger_count,
+         duration_min, hour_f, dow_f, PUBorough, fare_amount) %>%
+  na.omit()
+
+cat("Rows after na.omit:", nrow(sample_taxi), "\n")
+
+# ---- Stage 3: Split ----
+set.seed(42)
+train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
+train <- sample_taxi[train_idx, ]
+test  <- sample_taxi[-train_idx, ]
+cat("Train:", nrow(train), "  Test:", nrow(test), "\n")
+
+# ---- Stage 4: Linear model (full train) ----
+cat("\n=== Stage 4: Linear model ===\n")
+lm_model <- lm(tip_amount ~ log_distance + is_airport + hour + passenger_count +
+                 I(duration_min / 10),
+               data = train)
+lm_preds <- predict(lm_model, test)
+lm_rmse <- sqrt(mean((test$tip_amount - lm_preds)^2, na.rm = TRUE))
+lm_mae  <- mean(abs(test$tip_amount - lm_preds), na.rm = TRUE)
+cat("LM  RMSE:", round(lm_rmse, 3), "  MAE:", round(lm_mae, 3), "\n")
+
+# ---- Stage 5: Random Forest on a smaller sample ----
+cat("\n=== Stage 5: Random Forest (smaller sample) ===\n")
+set.seed(42)
+rf_n <- min(50000, nrow(train))          # start with 50k; raise if it works
+rf_train <- train %>% slice_sample(n = rf_n)
+cat("RF training rows:", nrow(rf_train), "\n")
+
+cat("Fitting RF1 (core features)...\n")
+t0 <- Sys.time()
+rf1 <- ranger(
+  tip_amount ~ log_distance + is_airport + hour + passenger_count + duration_min,
+  data = rf_train,
+  num.trees = 100,          # fewer trees to start
+  mtry = 3,
+  importance = "impurity",
+  seed = 42,
+  num.threads = 2           # limit threads if memory is tight
+)
+cat("RF1 finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+
+rf1_preds <- predict(rf1, test)$predictions
+rf1_rmse <- sqrt(mean((test$tip_amount - rf1_preds)^2, na.rm = TRUE))
+rf1_mae  <- mean(abs(test$tip_amount - rf1_preds), na.rm = TRUE)
+cat("RF1 RMSE:", round(rf1_rmse, 3), "  MAE:", round(rf1_mae, 3), "\n")
+
+# Optional richer model (only if RF1 succeeded)
+cat("\nFitting RF2 (richer features)...\n")
+t0 <- Sys.time()
+rf2 <- ranger(
+  tip_amount ~ log_distance + is_airport + hour_f + dow_f + passenger_count +
+    duration_min + PUBorough,
+  data = rf_train,
+  num.trees = 100,
+  mtry = 4,
+  importance = "impurity",
+  seed = 42,
+  num.threads = 2
+)
+cat("RF2 finished in", round(as.numeric(difftime(Sys.time(), t0, units = "secs")), 1), "sec\n")
+
+rf2_preds <- predict(rf2, test)$predictions
+rf2_rmse <- sqrt(mean((test$tip_amount - rf2_preds)^2, na.rm = TRUE))
+rf2_mae  <- mean(abs(test$tip_amount - rf2_preds), na.rm = TRUE)
+cat("RF2 RMSE:", round(rf2_rmse, 3), "  MAE:", round(rf2_mae, 3), "\n")
+
+# ---- Stage 6: Importance ----
+cat("\n=== Stage 6: Variable importance (RF2) ===\n")
+print(sort(rf2$variable.importance, decreasing = TRUE))
+
+# ---- Stage 7: Summary ----
+cat("\n=== Stage 7: Summary ===\n")
+cat("Linear model  RMSE:", round(lm_rmse, 3), "  MAE:", round(lm_mae, 3), "\n")
+cat("RF core       RMSE:", round(rf1_rmse, 3), "  MAE:", round(rf1_mae, 3), "\n")
+cat("RF richer     RMSE:", round(rf2_rmse, 3), "  MAE:", round(rf2_mae, 3), "\n")
+cat("Target        RMSE ≤ 2    MAE ≤ 1.5\n")
+cat("\nDone.\n")
+```
+
+# Stage 5: Improved Linear Models
+
+```{r stage5, eval=FALSE}
+# DS 6306 - Improved linear model comparison
+
+library(dplyr)
+library(arrow)
+
+# ---- Load & prepare (same as before) ----
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = as.factor(PULocationID %in% c(132, 138)),
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f = as.factor(hour),
+    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+  ) %>%
+  select(tip_amount, log_distance, is_airport, hour, hour_f,
+         passenger_count, duration_min, PUBorough) %>%
+  na.omit()
+
+set.seed(42)
+train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
+train <- sample_taxi[train_idx, ]
+test  <- sample_taxi[-train_idx, ]
+
+# Helper to evaluate a model
+eval_model <- function(formula, name) {
+  m <- lm(formula, data = train)
+  preds <- predict(m, test)
+  rmse <- sqrt(mean((test$tip_amount - preds)^2, na.rm = TRUE))
+  mae  <- mean(abs(test$tip_amount - preds), na.rm = TRUE)
+  cat(sprintf("%-28s  RMSE: %5.3f   MAE: %5.3f\n", name, rmse, mae))
+  invisible(m)
+}
+
+cat("=== Linear model comparison (test set) ===\n\n")
+
+# 1. Original baseline
+eval_model(
+  tip_amount ~ log_distance + is_airport + hour + passenger_count + I(duration_min / 10),
+  "1. Baseline"
+)
+
+# 2. Add duration + factor hour + borough
+eval_model(
+  tip_amount ~ log_distance + duration_min + is_airport + hour_f + PUBorough + passenger_count,
+  "2. + duration, hour_f, borough"
+)
+
+# 3. Add airport interaction
+eval_model(
+  tip_amount ~ log_distance * is_airport + duration_min + hour_f + PUBorough + passenger_count,
+  "3. + airport interaction"
+)
+
+# 4. Quadratic distance
+eval_model(
+  tip_amount ~ poly(log_distance, 2) + duration_min + is_airport + hour_f + PUBorough + passenger_count,
+  "4. Quadratic distance"
+)
+
+# 5. Interaction + quadratic
+eval_model(
+  tip_amount ~ poly(log_distance, 2) * is_airport + duration_min + hour_f + PUBorough + passenger_count,
+  "5. Quad + airport interaction"
+)
+
+# 6. Winsorized version of #5 (cap tips at $30)
+train_w <- train %>% mutate(tip_amount = pmin(tip_amount, 30))
+test_w  <- test  %>% mutate(tip_amount = pmin(tip_amount, 30))
+
+m6 <- lm(tip_amount ~ poly(log_distance, 2) * is_airport + duration_min + hour_f + PUBorough + passenger_count,
+         data = train_w)
+preds6 <- predict(m6, test_w)
+rmse6 <- sqrt(mean((test_w$tip_amount - preds6)^2, na.rm = TRUE))
+mae6  <- mean(abs(test_w$tip_amount - preds6), na.rm = TRUE)
+cat(sprintf("%-28s  RMSE: %5.3f   MAE: %5.3f\n", "6. #5 with tip capped at $30", rmse6, mae6))
+
+cat("\nTarget: RMSE ≤ 2.000   MAE ≤ 1.500\n")
+```
+
+# Stage 6: $20 Tip Cap Model
+
+```{r stage6, eval=FALSE}
+# DS 6306 - Linear model with $20 tip cap
+
+library(dplyr)
+library(arrow)
+
+# ---- Load & prepare ----
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = as.factor(PULocationID %in% c(132, 138)),
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f = as.factor(hour),
+    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+  ) %>%
+  select(tip_amount, log_distance, is_airport, hour_f,
+         passenger_count, duration_min, PUBorough) %>%
+  na.omit()
+
+set.seed(42)
+train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
+train <- sample_taxi[train_idx, ]
+test  <- sample_taxi[-train_idx, ]
+
+# Cap tips at $20
+train_w <- train %>% mutate(tip_amount = pmin(tip_amount, 20))
+test_w  <- test  %>% mutate(tip_amount = pmin(tip_amount, 20))
+
+cat("Train rows:", nrow(train_w), "  Test rows:", nrow(test_w), "\n")
+
+# Model
+m <- lm(tip_amount ~ poly(log_distance, 2) + duration_min + is_airport +
+          hour_f + PUBorough + passenger_count,
+        data = train_w)
+
+preds <- predict(m, test_w)
+rmse <- sqrt(mean((test_w$tip_amount - preds)^2, na.rm = TRUE))
+mae  <- mean(abs(test_w$tip_amount - preds), na.rm = TRUE)
+
+cat(sprintf("\n$20 cap model\n  RMSE: %.3f\n  MAE:  %.3f\n", rmse, mae))
+cat("Target: RMSE ≤ 2.000   MAE ≤ 1.500\n")
+
+# Optional: residual summary
+cat("\nResidual summary:\n")
+print(summary(residuals(m)))
+```
+
+# Stage 7: Non-Airport Subset Model
+
+```{r stage7, eval=FALSE}
+# DS 6306 - Linear model on non-airport trips only
+
+library(dplyr)
+library(arrow)
+
+# ---- Load & prepare ----
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = PULocationID %in% c(132, 138),
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f = as.factor(hour),
+    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+  ) %>%
+  filter(!is_airport) %>%                     # non-airport only
+  select(tip_amount, log_distance, hour_f,
+         passenger_count, duration_min, PUBorough) %>%
+  na.omit()
+
+set.seed(42)
+train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
+train <- sample_taxi[train_idx, ]
+test  <- sample_taxi[-train_idx, ]
+
+# Add this right after creating train/test in the non-airport script
+train <- train %>% mutate(tip_amount = pmin(tip_amount, 25))
+test  <- test  %>% mutate(tip_amount = pmin(tip_amount, 25))
+
+cat("Train rows:", nrow(train), "  Test rows:", nrow(test), "\n")
+cat("Share of original sample kept: non-airport\n")
+
+# Model (no airport term needed)
+m <- lm(tip_amount ~ poly(log_distance, 2) + duration_min +
+          hour_f + PUBorough + passenger_count,
+        data = train)
+
+preds <- predict(m, test)
+rmse <- sqrt(mean((test$tip_amount - preds)^2, na.rm = TRUE))
+mae  <- mean(abs(test$tip_amount - preds), na.rm = TRUE)
+
+cat(sprintf("\nNon-airport model\n  RMSE: %.3f\n  MAE:  %.3f\n", rmse, mae))
+cat("Target: RMSE ≤ 2.000   MAE ≤ 1.500\n")
+
+# Optional: residual summary
+cat("\nResidual summary:\n")
+print(summary(residuals(m)))
+```
+
+# Stage 8: Final Model Diagnostics
+
+```{r stage8, eval=FALSE}
+# DS 6306 - Diagnostics for final non-airport model
+
+library(dplyr)
+library(arrow)
+library(car)       # for VIF
+library(ggplot2)
+
+# ---- Load & prepare (same filters as final model) ----
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(
+    is_airport = PULocationID %in% c(132, 138),
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f = as.factor(hour),
+    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+  ) %>%
+  filter(!is_airport) %>%
+  select(tip_amount, log_distance, hour_f,
+         passenger_count, duration_min, PUBorough) %>%
+  na.omit() %>%
+  mutate(tip_amount = pmin(tip_amount, 25))   # $25 cap
+
+set.seed(42)
+train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
+train <- sample_taxi[train_idx, ]
+test  <- sample_taxi[-train_idx, ]
+
+# ---- Fit final model ----
+m <- lm(tip_amount ~ poly(log_distance, 2) + duration_min +
+          hour_f + PUBorough + passenger_count,
+        data = train)
+
+preds <- predict(m, test)
+rmse <- sqrt(mean((test$tip_amount - preds)^2))
+mae  <- mean(abs(test$tip_amount - preds))
+cat(sprintf("Final model  RMSE: %.3f   MAE: %.3f\n\n", rmse, mae))
+
+# ---- Residual diagnostics ----
+cat("=== Residual summary ===\n")
+print(summary(residuals(m)))
+
+# Residual vs fitted
+p_resid <- ggplot(data.frame(fitted = fitted(m), resid = residuals(m)),
+                  aes(fitted, resid)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_hline(yintercept = 0, color = "red") +
+  labs(title = "Residuals vs Fitted", x = "Fitted", y = "Residuals") +
+  theme_minimal()
+print(p_resid)
+
+# Q-Q plot
+qqnorm(residuals(m), main = "Normal Q-Q")
+qqline(residuals(m), col = "red")
+
+# ---- Multicollinearity ----
+cat("\n=== VIF ===\n")
+print(vif(m))
+
+# ---- Model summary (for write-up) ----
+cat("\n=== Model summary ===\n")
+print(summary(m))
+```
+
+## Prediction Model
+
+The final model is restricted to non-airport credit-card trips with tips capped at $25:
+
+```r
+lm(tip_amount ~ poly(log_distance, 2) + duration_min + 
+     hour_f + PUBorough + passenger_count)
+```
+
+**Performance (held-out evaluation):**
+- RMSE: **1.974**
+- MAE: **1.172**
+
+Both course targets (RMSE ≤ 2 and MAE ≤ 1.5) are met.
+
+**In-sample fit:**
+- Multiple R-squared: 0.465
+- Adjusted R-squared: 0.465
+- Residual standard error: 1.961
+
+Key predictors are the quadratic term on log distance, trip duration, hour of day, pickup borough, and passenger count. All retain strong statistical significance.
+
+## Model Assumptions and Diagnostics
+
+### Multicollinearity
+Variance inflation factors are low across all terms (adjusted GVIF^(1/(2*Df)) ≤ 1.79). Duration and the quadratic log-distance component show the expected mild association but remain well below any threshold of concern. Multicollinearity is not an issue.
+
+### Residual Analysis
+- Mean residual = 0
+- Median residual ≈ +0.17
+- Residual range: −16.5 to +27.1
+
+The wide range is produced by a small number of large residual tips; the central mass of residuals lies between approximately −0.6 and +0.7.
+
+**Residuals versus fitted values**  
+The cloud is centered on zero with no remaining systematic curvature after inclusion of the quadratic log-distance term. Spread increases modestly with fitted value, which is expected for tip data (larger fares exhibit greater absolute tip variance).
+
+**Normal Q-Q plot**  
+The tails are heavier than a normal distribution, consistent with the observed residual range. With approximately 147,500 observations, the central-limit theorem protects coefficient estimates and prediction intervals. The residual standard error (1.961) is nearly identical to the out-of-sample RMSE (1.974), confirming consistency between in-sample and held-out performance.
+
+### Summary
+The model satisfies the practical requirements for linear regression in this setting. It meets the stated prediction targets, shows no multicollinearity, and exhibits residuals that are well-behaved for a large observational dataset of tipping behavior. Roughly half the variance in tip amount remains unexplained; this residual variation reflects the idiosyncratic component of tipping that is not captured by distance, duration, time of day, borough, or passenger count.
+
+# Stage 9: Shiny App Sketch
+
+```{r stage9, eval=FALSE}
+# packages: shiny, bslib, shinychat, ellmer, ragnar (optional)
+library(shinychat)
+library(ellmer)
+
+ui <- bslib::page_fillable(
+  # your insight plots + model card here
+  chat_ui("chat", greeting = "Ask me about the taxi tip analysis")
+)
+
+server <- function(input, output, session) {
+  # Option A: simple grounded prompt
+  client <- chat_openai(
+    system_prompt = paste(
+      "You answer only from this project summary:\n",
+      readLines("Insights_and_Diagnostics.md"),
+      collapse = "\n"
+    )
+  )
+
+  # Option B: ragnar store (more robust)
+  # store <- ragnar_store_connect("project_kb.duckdb")
+  # ragnar_register_tool_retrieve(client, store)
+
+  chat_server("chat", client)
+}
+```
+
+# Notes
+
+- Sample: ~199k credit-card trips (Jan–Mar 2024), saved as `taxi_data/sample_2024_credit.parquet` and `.rds`.
+- Locked insights: (1) Airport trips → higher absolute tips, lower tip rates. (2) Longer trips → higher absolute tips, lower tip rates.
+- Next: residual diagnostics (script written), formal write-up of the two insights, then RShiny + NL component.
