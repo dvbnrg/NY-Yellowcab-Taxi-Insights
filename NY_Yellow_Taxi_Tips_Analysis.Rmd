@@ -330,6 +330,34 @@ Airport trips are typically longer, higher-fare journeys (many are flat-rate) an
 
 **Supporting visualization:** Boxplot of tip amount by airport vs. non-airport status.
 
+```{r insight1-plot, fig.cap="Tip amount by pickup type: airport (JFK/LGA) vs. non-airport credit-card trips."}
+library(dplyr)
+library(ggplot2)
+library(arrow)
+
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(is_airport = PULocationID %in% c(132, 138))   # JFK, LGA
+
+p1 <- ggplot(sample_taxi, aes(x = is_airport, y = tip_amount, fill = is_airport)) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  scale_x_discrete(labels = c("FALSE" = "Non-airport", "TRUE" = "Airport")) +
+  labs(title = "Tip Amount: Airport vs Non-Airport Pickups",
+       x = NULL, y = "Tip Amount ($)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+print(p1)
+```
+
 ## Insight 2: Longer trips generate higher tip amounts but lower tip percentages
 
 Mean tip amount rises steadily with trip distance:
@@ -346,7 +374,48 @@ Riders tip more dollars on longer trips, but a smaller share of the fare. This a
 
 **Supporting visualization:** Mean tip amount and tip rate by distance bin.
 
-# Stage 3: Plots and First Linear Model
+```{r insight2-plot, fig.cap="Mean tip amount (bars) and mean tip rate (line, scaled x20) by trip distance bin."}
+library(dplyr)
+library(ggplot2)
+library(arrow)
+
+data_dir <- "taxi_data"
+parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
+rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
+
+if (file.exists(parquet_path)) {
+  sample_taxi <- read_parquet(parquet_path)
+} else {
+  sample_taxi <- readRDS(rds_path)
+}
+
+sample_taxi <- sample_taxi %>%
+  mutate(dist_bin = cut(trip_distance,
+                        breaks = c(0, 1, 2, 5, 10, 20, Inf),
+                        labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+")))
+
+dist_summary <- sample_taxi %>%
+  group_by(dist_bin) %>%
+  summarise(
+    n = n(),
+    mean_tip = mean(tip_amount),
+    mean_rate = mean(tip_rate),
+    .groups = "drop"
+  )
+
+p2 <- dist_summary %>%
+  ggplot(aes(x = dist_bin)) +
+  geom_col(aes(y = mean_tip), fill = "steelblue", alpha = 0.8) +
+  geom_line(aes(y = mean_rate * 20, group = 1), color = "darkred", linewidth = 1) +  # scaled for dual axis feel
+  geom_point(aes(y = mean_rate * 20), color = "darkred") +
+  labs(title = "Tip Amount and Tip Rate by Distance",
+       x = "Trip Distance (miles)",
+       y = "Mean Tip Amount ($)") +
+  theme_minimal()
+print(p2)
+```
+
+# Stage 3: First Linear Model
 
 ```{r stage3}
 # DS 6306 - Insights + First Linear Model
@@ -395,16 +464,6 @@ airport_summary <- sample_taxi %>%
   )
 print(airport_summary)
 
-p1 <- ggplot(sample_taxi, aes(x = is_airport, y = tip_amount, fill = is_airport)) +
-  geom_boxplot(outlier.alpha = 0.1) +
-  scale_x_discrete(labels = c("FALSE" = "Non-airport", "TRUE" = "Airport")) +
-  labs(title = "Tip Amount: Airport vs Non-Airport Pickups",
-       x = NULL, y = "Tip Amount ($)") +
-  theme_minimal() +
-  theme(legend.position = "none")
-print(p1)
-# ggsave(file.path(data_dir, "insight1_airport_tip.png"), p1, width = 6, height = 4)
-
 # ---- Stage 4: Insight 2 - Distance ----
 cat("\n=== Stage 4: Insight 2 - Distance effect ===\n")
 dist_summary <- sample_taxi %>%
@@ -416,18 +475,6 @@ dist_summary <- sample_taxi %>%
     .groups = "drop"
   )
 print(dist_summary)
-
-p2 <- dist_summary %>%
-  ggplot(aes(x = dist_bin)) +
-  geom_col(aes(y = mean_tip), fill = "steelblue", alpha = 0.8) +
-  geom_line(aes(y = mean_rate * 20, group = 1), color = "darkred", linewidth = 1) +  # scaled for dual axis feel
-  geom_point(aes(y = mean_rate * 20), color = "darkred") +
-  labs(title = "Tip Amount and Tip Rate by Distance",
-       x = "Trip Distance (miles)",
-       y = "Mean Tip Amount ($)") +
-  theme_minimal()
-print(p2)
-# ggsave(file.path(data_dir, "insight2_distance.png"), p2, width = 7, height = 4)
 
 # ---- Stage 5: First linear model ----
 cat("\n=== Stage 5: Linear model ===\n")
@@ -455,7 +502,7 @@ print(summary(residuals(model)))
 
 # ---- Stage 6: Done ----
 cat("\n=== Stage 6: Done ===\n")
-cat("Review the two plots and the model output.\n")
+cat("Review the model output.\n")
 cat("Next: improve the model (add borough, better hour treatment, check assumptions) if needed.\n")
 ```
 
