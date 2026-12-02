@@ -24,15 +24,16 @@ This document consolidates the analysis pipeline for predicting tip amounts on N
 lm(tip_amount ~ poly(log_distance, 2) + duration_min + hour_f + PUBorough + passenger_count)
 ```
 
-**Held-out performance**: RMSE 1.974, MAE 1.172 (targets met).
+**Held-out performance**: RMSE 1.974, MAE 1.172 (targets met, with test tips capped at $25; uncapped RMSE is 2.010 — see Prediction Model).
 
 # Stage 1: Data Preparation (2024 Credit-Card Sample)
 
 Downloads Jan–Mar 2024 from Hugging Face, filters to credit-card trips, samples ~200k, adds features, joins zones.
 
-```{r stage1, eval=FALSE}
+```{r stage1, eval=!file.exists(file.path("taxi_data", "sample_2024_credit.rds")) && !file.exists(file.path("taxi_data", "sample_2024_credit.parquet"))}
 # DS 6306 - NYC Yellow Taxi Tips (2024 starter)
 # Downloads monthly parquet files, filters to credit card, samples early, cleans, joins zones
+# Only runs when the saved sample is missing (Stages 2-8 read the saved sample).
 
 library(arrow)
 library(dplyr)
@@ -62,7 +63,8 @@ for (i in seq_along(urls)) {
   u <- urls[i]
   f <- dest_paths[i]
   cat("  Checking", basename(f), "... ")
-  if (!file.exists(f)) {
+  # Re-download if missing or if it is a Git LFS pointer stub (~133 bytes, not real parquet)
+  if (!file.exists(f) || file.size(f) < 1e6) {
     cat("downloading\n")
     t0 <- Sys.time()
     download.file(u, f, mode = "wb", quiet = TRUE)
@@ -171,7 +173,7 @@ saveRDS(sample_taxi, file.path(data_dir, "sample_2024_credit.rds"))
 
 # Stage 2: Exploratory Insights
 
-```{r stage2, eval=FALSE}
+```{r stage2}
 # DS 6306 - Insights EDA (2024 credit-card sample)
 # Assumes sample was saved as sample_2024_credit.parquet or .rds
 
@@ -346,14 +348,13 @@ Riders tip more dollars on longer trips, but a smaller share of the fare. This a
 
 # Stage 3: Plots and First Linear Model
 
-```{r stage3, eval=FALSE}
+```{r stage3}
 # DS 6306 - Insights + First Linear Model
 # Loads the credit-card sample, creates insight plots, fits baseline lm
 
 library(dplyr)
 library(ggplot2)
 library(arrow)
-library(broom)
 
 # ---- Stage 1: Load ----
 cat("=== Stage 1: Load sample ===\n")
@@ -460,7 +461,7 @@ cat("Next: improve the model (add borough, better hour treatment, check assumpti
 
 # Stage 4: Random Forest Comparison
 
-```{r stage4, eval=FALSE}
+```{r stage4}
 # DS 6306 - Random Forest (safer / memory-conscious version)
 
 library(dplyr)
@@ -575,7 +576,7 @@ cat("\nDone.\n")
 
 # Stage 5: Improved Linear Models
 
-```{r stage5, eval=FALSE}
+```{r stage5}
 # DS 6306 - Improved linear model comparison
 
 library(dplyr)
@@ -666,7 +667,7 @@ cat("\nTarget: RMSE ≤ 2.000   MAE ≤ 1.500\n")
 
 # Stage 6: $20 Tip Cap Model
 
-```{r stage6, eval=FALSE}
+```{r stage6}
 # DS 6306 - Linear model with $20 tip cap
 
 library(dplyr)
@@ -724,7 +725,7 @@ print(summary(residuals(m)))
 
 # Stage 7: Non-Airport Subset Model
 
-```{r stage7, eval=FALSE}
+```{r stage7}
 # DS 6306 - Linear model on non-airport trips only
 
 library(dplyr)
@@ -763,7 +764,6 @@ train <- train %>% mutate(tip_amount = pmin(tip_amount, 25))
 test  <- test  %>% mutate(tip_amount = pmin(tip_amount, 25))
 
 cat("Train rows:", nrow(train), "  Test rows:", nrow(test), "\n")
-cat("Share of original sample kept: non-airport\n")
 
 # Model (no airport term needed)
 m <- lm(tip_amount ~ poly(log_distance, 2) + duration_min +
@@ -784,7 +784,7 @@ print(summary(residuals(m)))
 
 # Stage 8: Final Model Diagnostics
 
-```{r stage8, eval=FALSE}
+```{r stage8}
 # DS 6306 - Diagnostics for final non-airport model
 
 library(dplyr)
@@ -862,17 +862,21 @@ print(summary(m))
 The final model is restricted to non-airport credit-card trips with tips capped at $25:
 
 ```r
-lm(tip_amount ~ poly(log_distance, 2) + duration_min + 
-     hour_f + PUBorough + passenger_count)
+lm(tip_amount ~ poly(log_distance, 2) + duration_min +
+     hour_f + PUBorough + passenger_count, data = train)
 ```
 
-**Performance (held-out evaluation):**
+**Performance (held-out evaluation, test tips capped at $25):**
+
 - RMSE: **1.974**
 - MAE: **1.172**
 
-Both course targets (RMSE ≤ 2 and MAE ≤ 1.5) are met.
+Both course targets (RMSE ≤ 2 and MAE ≤ 1.5) are met on this basis.
+
+**Caveat: the cap is applied to the test set too.** The metrics above score predictions against capped tips, which hides errors on the 32 test trips with tips over $25. Scored against the uncapped test tips, the same model gives **RMSE 2.010** (just above the RMSE ≤ 2 target) and **MAE 1.176**. Treat the RMSE target as borderline until this is resolved.
 
 **In-sample fit:**
+
 - Multiple R-squared: 0.465
 - Adjusted R-squared: 0.465
 - Residual standard error: 1.961
@@ -928,6 +932,8 @@ server <- function(input, output, session) {
 
   chat_server("chat", client)
 }
+
+shinyApp(ui, server)
 ```
 
 # Notes
