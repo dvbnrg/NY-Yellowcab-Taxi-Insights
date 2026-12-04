@@ -3,53 +3,87 @@
 library(dplyr)
 library(arrow)
 
-# ---- Load & prepare ----
+# ---- 1. Load & prepare ----
 data_dir <- "taxi_data"
 parquet_path <- file.path(data_dir, "sample_2024_credit.parquet")
 rds_path     <- file.path(data_dir, "sample_2024_credit.rds")
 
-if (file.exists(parquet_path)) {
-  sample_taxi <- read_parquet(parquet_path)
+sample_taxi <- if (file.exists(parquet_path)) {
+  read_parquet(parquet_path)
+} else if (file.exists(rds_path)) {
+  readRDS(rds_path)
 } else {
-  sample_taxi <- readRDS(rds_path)
+  stop("No sample file found in ", data_dir, ". Run the data prep script first.")
 }
 
-sample_taxi <- sample_taxi %>%
+n_initial <- nrow(sample_taxi)
+
+non_airport <- sample_taxi %>%
   mutate(
     is_airport = PULocationID %in% c(132, 138),
     log_distance = log(pmax(trip_distance, 0.1)),
-    hour_f = as.factor(hour),
-    PUBorough = as.factor(ifelse(is.na(PUBorough), "Unknown", PUBorough))
+    hour_f = factor(hour),
+    PUBorough = factor(if_else(is.na(PUBorough) | PUBorough == "", "Unknown", as.character(PUBorough)))
   ) %>%
-  filter(!is_airport) %>%                     # non-airport only
-  select(tip_amount, log_distance, hour_f,
-         passenger_count, duration_min, PUBorough) %>%
+  filter(!is_airport) %>%
+  select(tip_amount, log_distance, hour_f, passenger_count, duration_min, PUBorough) %>%
   na.omit()
 
+cat(sprintf(
+  "Non-airport rows: %d / %d (%.1f%%)\n",
+  nrow(non_airport),
+  n_initial,
+  100 * nrow(non_airport) / n_initial
+))
+
+# ---- 2. Split & align factor levels ----
 set.seed(42)
-train_idx <- sample(nrow(sample_taxi), 0.8 * nrow(sample_taxi))
-train <- sample_taxi[train_idx, ]
-test  <- sample_taxi[-train_idx, ]
+train_idx <- sample(seq_len(nrow(non_airport)), size = floor(0.8 * nrow(non_airport)))
+train <- non_airport[train_idx, , drop = FALSE]
+test  <- non_airport[-train_idx, , drop = FALSE]
 
-# Add this right after creating train/test in the non-airport script
-train <- train %>% mutate(tip_amount = pmin(tip_amount, 25))
-test  <- test  %>% mutate(tip_amount = pmin(tip_amount, 25))
+factor_cols <- names(Filter(is.factor, train))
+for (col in factor_cols) {
+  lvls <- levels(train[[col]])
+  test[[col]] <- factor(as.character(test[[col]]), levels = lvls)
+}
+test <- na.omit(test)
 
-cat("Train rows:", nrow(train), "  Test rows:", nrow(test), "\n")
-cat("Share of original sample kept: non-airport\n")
+# Cap tips at $25 on train (and keep both capped and raw test targets)
+cap_val <- 25
+train_w <- train %>% mutate(tip_amount = pmin(tip_amount, cap_val))
+test_w  <- test  %>% mutate(tip_amount = pmin(tip_amount, cap_val))
 
-# Model (no airport term needed)
-m <- lm(tip_amount ~ poly(log_distance, 2) + duration_min +
-          hour_f + PUBorough + passenger_count,
-        data = train)
+cat("Train rows:", nrow(train_w), "  Test rows:", nrow(test_w), "\n")
 
-preds <- predict(m, test)
-rmse <- sqrt(mean((test$tip_amount - preds)^2, na.rm = TRUE))
-mae  <- mean(abs(test$tip_amount - preds), na.rm = TRUE)
+# ---- 3. Fit & evaluate ----
+m <- lm(
+  tip_amount ~ poly(log_distance, 2, raw = TRUE) + duration_min +
+    hour_f + PUBorough + passenger_count,
+  data = train_w
+)
 
-cat(sprintf("\nNon-airport model\n  RMSE: %.3f\n  MAE:  %.3f\n", rmse, mae))
-cat("Target: RMSE ≤ 2.000   MAE ≤ 1.500\n")
+preds <- predict(m, newdata = test_w)
 
-# Optional: residual summary
-cat("\nResidual summary:\n")
+calc_metrics <- function(actual, predicted) {
+  valid <- !is.na(actual) & !is.na(predicted)
+  err <- actual[valid] - predicted[valid]
+  c(
+    rmse = sqrt(mean(err^2)),
+    mae  = mean(abs(err))
+  )
+}
+
+m_capped <- calc_metrics(test_w$tip_amount, preds)
+m_raw    <- calc_metrics(test$tip_amount, preds)
+
+cat(sprintf("\nNon-airport model ($25-capped test y)\n  RMSE: %.3f\n  MAE:  %.3f\n",
+            m_capped["rmse"], m_capped["mae"]))
+cat(sprintf("\nNon-airport model (uncapped raw test y)\n  RMSE: %.3f\n  MAE:  %.3f\n",
+            m_raw["rmse"], m_raw["mae"]))
+cat("Train R2:", round(summary(m)$r.squared, 4), "\n")
+cat("Target: RMSE <= 2.000   MAE <= 1.500\n")
+
+# ---- 4. Residual check ----
+cat("\nResidual summary (train_w):\n")
 print(summary(residuals(m)))
