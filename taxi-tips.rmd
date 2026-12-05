@@ -1,411 +1,541 @@
-                   ---
-                   title: "Predicting NYC Yellow Taxi Tips"
-                   subtitle: "DS 6306 Final Project: 2024, credit card trips"
-                   date: "`r format(Sys.Date(), '%B %d, %Y')`"
-                   output:
-                     html_document:
-                       toc: true
-                       toc_float: true
-                       number_sections: true
-                       code_folding: show
-                       theme: flatly
-                   ---
-
-                   ```{r setup, include=FALSE}
-                   knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
-                                         fig.width = 9, fig.height = 5, fig.align = "center")
-                   ```
-
-                   # Overview
-
-                   **Question:** can we predict how much a rider will tip, and what drives tipping in NYC Yellow Taxis?
-
-                   - **Data:** 2024 Yellow Taxi trips, credit card only (cash tips are not recorded)
-                   - **Sample:** about 200,000 trips, an equal number from each month (not weighted by monthly volume)
-                   - **Target:** linear regression with RMSE ≤ 2 and MAE ≤ 1.5
-                   - **Run from:** the project root (knitr uses the folder that holds this file)
-
-                   # Setup
-
-                   ```{r libraries}
-                   suppressPackageStartupMessages({
-                     library(arrow)
-                     library(dplyr)
-                     library(lubridate)
-                     library(ggplot2)
-                   })
-                   theme_set(theme_minimal())
-                   ```
-
-                   ```{r config}
-                   MONTHS   <- 1:12         # full year 2024
-                   SAMPLE_N <- 200000
-                   SEED     <- 42
-                   AIRPORTS <- c(132, 138)  # JFK, LaGuardia
-                   TIP_CAP  <- 25
-
-                   data_dir    <- "taxi_data"
-                   sample_path <- file.path(data_dir, sprintf("sample_2024_v2_m%02d-%02d.parquet", min(MONTHS), max(MONTHS)))
-                   hf_url      <- "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main"
-                   zone_url    <- "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
-                   ```
-
-                   # Data
-
-                   ## Build the sample
-
-                   The first run downloads the monthly files. Later runs reuse the cached sample.
-                   One month is processed at a time, so only one month of trips is in memory.
-
-                   **Filters:** card payment, distance 0–50 miles, positive fare and total, tip $0–50,
-                   1–6 passengers, known pickup and dropoff zones, duration 1–120 minutes.
-
-                   ```{r build-sample}
-                   fetch <- function(url, dest) {
-                     if (!file.exists(dest)) {
-                       tmp <- paste0(dest, ".tmp")   # a failed download never leaves a half file behind
-                       stopifnot(download.file(url, tmp, mode = "wb") == 0)
-                       file.rename(tmp, dest)
-                     }
-                     dest
-                   }
-
-                   # one month at a time, so only one month of trips is ever in memory
-                   sample_month <- function(m, n) {
-                     file <- sprintf("yellow_tripdata_2024-%02d.parquet", m)
-                     path <- fetch(file.path(hf_url, file), file.path(data_dir, file))
-                     message("Sampling ", file)
-                     gc()
-
-                     open_dataset(path) %>%
-                       select(tpep_pickup_datetime, tpep_dropoff_datetime, passenger_count, trip_distance,
-                              fare_amount, tip_amount, total_amount, payment_type, PULocationID, DOLocationID) %>%
-                       filter(payment_type == 1,                     # card only: cash tips are not recorded
-                              trip_distance > 0, trip_distance < 50,
-                              fare_amount > 0, total_amount > 0,
-                              tip_amount >= 0, tip_amount < 50,
-                              passenger_count > 0, passenger_count <= 6,
-                              !is.na(PULocationID), !is.na(DOLocationID)) %>%
-                       collect() %>%
-                       # TLC times are NYC clock times with no zone; read them as UTC so the computer's own
-                       # time zone cannot shift the hour
-                       mutate(pickup  = with_tz(tpep_pickup_datetime, "UTC"),
-                              dropoff = with_tz(tpep_dropoff_datetime, "UTC"),
-                              duration_min = as.numeric(difftime(dropoff, pickup, units = "mins"))) %>%
-                       filter(duration_min > 1, duration_min < 120) %>%
-                       slice_sample(n = n) %>%
-                       mutate(hour = hour(pickup), tip_rate = tip_amount / fare_amount)
-                   }
-
-                   # equal number of trips from each month (not weighted by monthly trip volume)
-                   build_sample <- function() {
-                     dir.create(data_dir, showWarnings = FALSE)
-                     options(timeout = max(600, getOption("timeout")))
-
-                     zones <- read.csv(fetch(zone_url, file.path(data_dir, "taxi_zone_lookup.csv"))) %>%
-                       select(PULocationID = LocationID, PUBorough = Borough)
-
-                     set.seed(SEED)
-                     lapply(MONTHS, sample_month, n = ceiling(SAMPLE_N / length(MONTHS))) %>%
-                       bind_rows() %>%
-                       left_join(zones, by = "PULocationID") %>%
-                       write_parquet(sample_path)
-                   }
-
-                   if (!file.exists(sample_path)) build_sample()
-                   ```
-
-                   ## Feature engineering
-
-                   | Feature | Meaning |
-                   |---|---|
-                   | `is_airport` | Pickup at JFK or LaGuardia |
-                   | `log_distance` | Log of trip miles (floor of 0.1) |
-                   | `hour_f` | Pickup hour as a category |
-                   | `pre_tip` | Bill before tip: fare, surcharges, tolls |
-                   | `PUBorough` | Pickup borough |
-                   | `dist_bin` | Distance band, used for summaries |
-
-                   ```{r features}
-                   taxi <- read_parquet(sample_path) %>%
-                     mutate(
-                       is_airport   = PULocationID %in% AIRPORTS,
-                       log_distance = log(pmax(trip_distance, 0.1)),
-                       hour_f       = factor(hour),
-                       pre_tip      = total_amount - tip_amount,   # bill before tip: fare, surcharges, tolls
-                       PUBorough    = factor(if_else(is.na(PUBorough) | PUBorough == "", "Unknown", as.character(PUBorough))),
-                       dist_bin     = cut(trip_distance, c(0, 1, 2, 5, 10, 20, Inf),
-                                          labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+"))
-                     )
-                   ```
-
-                   ## Leakage check
-
-                   If `total_amount` left out the tip on some trips, `pre_tip` would give the tip away.
-                   Those trips would tend to show a pre-tip bill below the fare.
-
-                   ```{r leakage-check}
-                   n_below <- sum(taxi$pre_tip < taxi$fare_amount - 0.01)
-                   ```
-
-                   **Result:** `r format(n_below, big.mark = ",")` of `r format(nrow(taxi), big.mark = ",")`
-                   trips have a pre-tip bill below the fare (expected: zero or near zero).
-
-                   # Insights
-
-                   ```{r tip-summary}
-                   tip_summary <- function(df, ...) {
-                     df %>%
-                       group_by(...) %>%
-                       summarise(n = n(),
-                                 mean_tip      = mean(tip_amount),
-                                 median_tip    = median(tip_amount),
-                                 mean_rate     = mean(tip_rate),
-                                 weighted_rate = sum(tip_amount) / sum(fare_amount),
-                                 .groups = "drop")
-                   }
-                   ```
-
-                   ## Airport vs non-airport
-
-                   ```{r airport}
-                   by_airport <- tip_summary(taxi, is_airport)
-                   knitr::kable(by_airport, digits = 3)
-
-                   ggplot(taxi, aes(is_airport, tip_amount, fill = is_airport)) +
-                     geom_boxplot(outlier.alpha = 0.08, show.legend = FALSE) +
-                     coord_cartesian(ylim = c(0, 25)) +
-                     scale_x_discrete(labels = c("Non-airport", "Airport")) +
-                     labs(title = "Tip by pickup type", x = NULL, y = "Tip ($)")
-                   ```
-
-                   ## Distance: tip dollars vs tip rate
-
-                   ```{r distance}
-                   by_dist <- tip_summary(taxi, dist_bin)
-                   knitr::kable(by_dist, digits = 3)
-
-                   rate_scale <- max(by_dist$mean_tip) / max(by_dist$mean_rate)
-
-                   ggplot(by_dist, aes(dist_bin)) +
-                     geom_col(aes(y = mean_tip), fill = "steelblue") +
-                     geom_line(aes(y = mean_rate * rate_scale, group = 1), colour = "darkred", linewidth = 1.1) +
-                     scale_y_continuous("Mean tip ($), bars",
-                                        sec.axis = sec_axis(~ . / rate_scale, name = "Mean tip rate, line")) +
-                     labs(title = "Longer trips: tip dollars vs tip rate", x = "Miles")
-                   ```
-
-                   ## Time of day and borough
-
-                   ```{r hour}
-                   knitr::kable(tip_summary(taxi, hour), digits = 3)
-
-                   by_hour <- taxi %>%
-                     filter(PUBorough %in% c("Manhattan", "Queens", "Brooklyn")) %>%
-                     tip_summary(PUBorough, hour) %>%
-                     filter(n >= 100)
-
-                   ggplot(by_hour, aes(hour, mean_tip, colour = PUBorough)) +
-                     geom_line() +
-                     geom_point() +
-                     labs(title = "Mean tip by pickup hour (cells with n >= 100)", x = "Hour",
-                          y = "Mean tip ($)", colour = "Borough")
-                   ```
-
-                   # Models
-
-                   ## Fitting and scoring
-
-                   80/20 split. Training tips are capped where noted. Each model is scored against both
-                   raw and capped test tips, and predictions below zero are set to zero.
-
-                   ```{r run-lm}
-                   run_lm <- function(name, formula, data, cap = TIP_CAP, seed = SEED) {
-                     data <- na.omit(data[, all.vars(formula)])
-                     set.seed(seed)
-                     idx   <- sample(nrow(data), floor(0.8 * nrow(data)))
-                     train <- data[idx, ]
-                     test  <- data[-idx, ]
-                     if ("PUBorough" %in% names(data)) test <- test[test$PUBorough %in% train$PUBorough, ]
-
-                     train$tip_amount <- pmin(train$tip_amount, cap)
-                     fit  <- lm(formula, data = train)
-                     pred <- pmax(predict(fit, test), 0)   # a tip cannot be negative
-                     rmse <- function(y) sqrt(mean((y - pred)^2))
-                     mae  <- function(y) mean(abs(y - pred))
-                     capped <- pmin(test$tip_amount, cap)
-
-                     list(fit = fit,
-                          scores = data.frame(model = name,
-                                              rmse_raw = rmse(test$tip_amount), mae_raw = mae(test$tip_amount),
-                                              rmse_capped = rmse(capped), mae_capped = mae(capped),
-                                              train_r2 = summary(fit)$r.squared))
-                   }
-                   ```
-
-                   ## Model progression
-
-                   | Model | Change |
-                   |---|---|
-                   | 1 | Baseline |
-                   | 2 | Hour as a category, plus borough |
-                   | 3 | Quadratic log distance, training tips capped at $25 |
-                   | 4 | Non-airport trips only |
-                   | 5 | Adds fare (row 4 missed RMSE on raw test tips) |
-                   | 6 | Adds pre-tip total (row 5 missed on some full-year splits) |
-
-                   ```{r models}
-                   f_base  <- tip_amount ~ log_distance + is_airport + hour + passenger_count + duration_min
-                   f_rich  <- tip_amount ~ log_distance + is_airport + hour_f + PUBorough + passenger_count + duration_min
-                   f_quad  <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + is_airport + hour_f + PUBorough +
-                     passenger_count + duration_min
-                   f_na    <- update(f_quad, . ~ . - is_airport)    # non-airport trips
-                   f_fare  <- update(f_na, . ~ . + fare_amount)
-                   f_final <- update(f_na, . ~ . + pre_tip)
-
-                   nonair <- filter(taxi, !is_airport)
-                   final  <- run_lm("6. Final: non-airport + pre-tip total", f_final, nonair)
-                   scores <- bind_rows(
-                     run_lm("1. Baseline", f_base, taxi, cap = Inf)$scores,
-                     run_lm("2. + hour factor, borough", f_rich, taxi, cap = Inf)$scores,
-                     run_lm("3. + quadratic distance", f_quad, taxi)$scores,
-                     run_lm("4. Non-airport only", f_na, nonair)$scores,
-                     run_lm("5. Non-airport + fare", f_fare, nonair)$scores,
-                     final$scores
-                   ) %>% arrange(model)
-
-                   knitr::kable(scores, digits = 3, caption = "Target: RMSE <= 2, MAE <= 1.5")
-                   ```
-
-                   **Final model on raw test tips:** RMSE `r round(final$scores$rmse_raw, 3)`,
-                   MAE `r round(final$scores$mae_raw, 3)`. Target met:
-                   **`r ifelse(final$scores$rmse_raw <= 2 & final$scores$mae_raw <= 1.5, "yes", "no")`**.
-                   The final model covers non-airport pickups only.
-
-                   ## Stability across splits
-
-                   Does the result depend on the split? Test error on raw tips over ten 80/20 splits.
-
-                   ```{r split-check}
-                   split_check <- function(formula) {
-                     bind_rows(lapply(1:10, function(s) run_lm("", formula, nonair, seed = s)$scores))
-                   }
-                   candidates <- list("5. + fare" = f_fare, "6. + pre-tip total" = f_final)
-
-                   stability <- bind_rows(lapply(candidates, split_check), .id = "candidate") %>%
-                     group_by(candidate = factor(candidate, levels = names(candidates))) %>%
-                     summarise(across(c(rmse_raw, mae_raw), list(min = min, mean = mean, max = max)),
-                               .groups = "drop")
-
-                   knitr::kable(stability, digits = 3)
-                   ```
-
-                   # Diagnostics (final model)
-
-                   ## Residuals
-
-                   ```{r residuals}
-                   set.seed(SEED)
-                   diag_df <- data.frame(fitted = fitted(final$fit), resid = residuals(final$fit)) %>%
-                     slice_sample(n = 25000)
-
-                   ggplot(diag_df, aes(fitted, resid)) +
-                     geom_point(alpha = 0.15, size = 0.6) +
-                     geom_hline(yintercept = 0, colour = "firebrick") +
-                     geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), se = FALSE) +
-                     labs(title = "Residuals vs fitted (25k sample)", x = "Fitted ($)", y = "Residual ($)")
-                   ```
-
-                   ## Normality
-
-                   ```{r qq}
-                   ggplot(diag_df, aes(sample = resid)) +
-                     geom_qq(alpha = 0.25, size = 0.7) +
-                     geom_qq_line(colour = "firebrick") +
-                     labs(title = "Residual Q-Q (25k sample)", x = "Theoretical", y = "Sample")
-                   ```
-
-                   ## Collinearity and coefficients
-
-                   ```{r vif-summary}
-                   car::vif(final$fit, type = "terms")
-                   summary(final$fit)
-                   ```
-
-                   # Key takeaways by stage
-
-                   ```{r takeaway-values, include=FALSE}
-                   usd <- function(x) sprintf("$%.2f", x)
-                   pct <- function(x) sprintf("%.1f%%", 100 * x)
-                   num <- function(x) sprintf("%.3f", x)
-
-                   air     <- filter(by_airport, is_airport)
-                   city    <- filter(by_airport, !is_airport)
-                   short   <- slice_head(by_dist, n = 1)
-                   long    <- slice_tail(by_dist, n = 1)
-                   by_h    <- tip_summary(taxi, hour)
-                   peak    <- slice_max(by_h, weighted_rate, n = 1, with_ties = FALSE)
-                   low     <- slice_min(by_h, weighted_rate, n = 1, with_ties = FALSE)
-                   score   <- function(prefix) scores$rmse_raw[startsWith(scores$model, prefix)]
-                   final_s <- filter(stability, candidate == "6. + pre-tip total")
-                   ```
-
-                   The stages follow the order of the original scripts. Numbers are filled in from this run.
-
-                   ## Stage 1: Data preparation
-
-                   - **Scope:** `r format(nrow(taxi), big.mark = ",")` credit card trips. Findings do not cover cash riders.
-                   - **Time zones:** TLC times are NYC clock times. Converting them can shift every pickup hour.
-                   - **Leakage:** `r format(n_below, big.mark = ",")` trips have a pre-tip bill below the fare.
-
-                   ## Stage 2: Exploratory insights
-
-                   - **Airport:** bigger tips (`r usd(air$mean_tip)` vs. `r usd(city$mean_tip)` on average), but a different share of fare (`r pct(air$weighted_rate)` vs. `r pct(city$weighted_rate)`).
-                   - **Distance:** `r short$dist_bin` mile trips average `r usd(short$mean_tip)` (`r pct(short$weighted_rate)` of fare); `r long$dist_bin` mile trips average `r usd(long$mean_tip)` (`r pct(long$weighted_rate)`).
-                   - **Time of day:** tips as a share of fare peak at hour `r peak$hour` (`r pct(peak$weighted_rate)`) and are lowest at hour `r low$hour` (`r pct(low$weighted_rate)`). Surcharges may explain part of the gap.
-                   - **Measure:** the rates above are total tips divided by total fares. A simple average of trip-level rates is easily distorted by tiny fares.
-
-                   ## Stage 3: Plots and first linear model
-
-                   - **Baseline:** test RMSE `r num(score("1."))` against a target of 2.
-                   - **Next step:** hour as a category plus borough gives `r num(score("2."))`.
-
-                   ## Stage 4: Random forest comparison
-
-                   - **Purpose:** check whether a flexible model finds structure the linear model misses.
-                   - **Not carried forward:** the assignment limits methods to those studied in the course, and the final model is linear regression. No forest scores are reported here.
-
-                   ## Stage 5: Improved linear models
-
-                   - **Curved distance effect:** squared log distance was kept. Row 3, which also caps training tips, gives RMSE `r num(score("3."))`.
-                   - **Not carried forward:** the airport interaction and the $30 cap.
-
-                   ## Stage 6: Tip cap
-
-                   - **Idea:** limit the pull of very large tips when fitting.
-                   - **Choice:** the stage tried $20; this report caps training tips at $`r TIP_CAP`.
-                   - **Reporting:** quote errors on raw test tips, since capped scores leave out the hardest misses.
-
-                   ## Stage 7: Non-airport subset
-
-                   - **Narrower scope:** non-airport trips only, RMSE `r num(score("4."))`.
-                   - **Trade-off:** the model no longer predicts airport pickups.
-
-                   ## Stage 8: Final model and diagnostics
-
-                   - **Pre-tip total:** adding the bill before tip gives RMSE `r num(final$scores$rmse_raw)` and MAE `r num(final$scores$mae_raw)`.
-                   - **Ten splits:** RMSE averages `r num(final_s$rmse_raw_mean)` (range `r num(final_s$rmse_raw_min)` to `r num(final_s$rmse_raw_max)`); the worst MAE is `r num(final_s$mae_raw_max)`.
-                   - **Verdict:** RMSE `r if (final_s$rmse_raw_max <= 2) "meets the target on all ten splits" else if (final_s$rmse_raw_mean <= 2) "meets the target on average, but not on every split" else "misses the target on average"`.
-                   - **Caveat:** features were added after seeing test results, so these scores may be somewhat optimistic.
-                   - **Assumptions:** judge normality and constant spread from the plots above. Heavy tails make bell-curve prediction ranges unreliable.
-
-                   ## Stage 9: Shiny app
-
-                   - **Goal:** let users explore the results and ask questions in plain English.
-                   - **Still required:** retrieval (RAG) or a fine-tuned model, and at least two evaluation metrics. The app is not part of this report.
-
-                   # Session info
-
-                   ```{r session-info}
-                   sessionInfo()
-                   ```
+---
+title: "Predicting NYC Yellow Taxi Tips"
+subtitle: "DS 6306 Final Project: 2024, credit card trips"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      fig.width = 9, fig.height = 5, fig.align = "center")
+```
+
+# Overview
+
+**Question:** can we predict how much a rider will tip, and what drives tipping in NYC Yellow Taxis?
+
+- **Data:** 2024 Yellow Taxi trips, credit card only (cash tips are not recorded)
+- **Sample:** about 200,000 trips, an equal number from each month (not weighted by monthly volume)
+- **Target:** linear regression with RMSE ≤ 2 and MAE ≤ 1.5
+- **Run from:** the project root (knitr uses the folder that holds this file)
+
+# Setup
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(arrow)
+  library(dplyr)
+  library(lubridate)
+  library(ggplot2)
+})
+theme_set(theme_minimal())
+```
+
+```{r config}
+MONTHS   <- 1:12         # full year 2024
+SAMPLE_N <- 200000
+SEED     <- 42
+AIRPORTS <- c(132, 138)  # JFK, LaGuardia
+TIP_CAP  <- 25
+
+data_dir    <- "taxi_data"
+sample_path <- file.path(data_dir, sprintf("sample_2024_v2_m%02d-%02d.parquet", min(MONTHS), max(MONTHS)))
+hf_url      <- "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main"
+zone_url    <- "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
+
+# progress lines for the console / knit log. They go to stderr, so they stay out of the
+# HTML; message() would be swallowed, because the setup chunk sets message = FALSE.
+log_line <- function(tag, ...) cat(format(Sys.time(), "[%H:%M:%S] "), "[", tag, "] ", ..., "\n",
+                                   sep = "", file = stderr())
+```
+
+# Data
+
+## Build the sample
+
+The first run downloads the monthly files. Later runs reuse the cached sample.
+One month is processed at a time, so only one month of trips is in memory.
+
+**Filters:** card payment, distance 0–50 miles, positive fare and total, tip $0–50,
+1–6 passengers, known pickup and dropoff zones, duration 1–120 minutes.
+
+```{r build-sample}
+fetch <- function(url, dest) {
+  if (!file.exists(dest)) {
+    tmp <- paste0(dest, ".tmp")   # a failed download never leaves a half file behind
+    stopifnot(download.file(url, tmp, mode = "wb") == 0)
+    file.rename(tmp, dest)
+  }
+  dest
+}
+
+# one month at a time, so only one month of trips is ever in memory
+sample_month <- function(m, n) {
+  file <- sprintf("yellow_tripdata_2024-%02d.parquet", m)
+  path <- fetch(file.path(hf_url, file), file.path(data_dir, file))
+  message("Sampling ", file)
+  gc()
+
+  open_dataset(path) %>%
+    select(tpep_pickup_datetime, tpep_dropoff_datetime, passenger_count, trip_distance,
+           fare_amount, tip_amount, total_amount, payment_type, PULocationID, DOLocationID) %>%
+    filter(payment_type == 1,                     # card only: cash tips are not recorded
+           trip_distance > 0, trip_distance < 50,
+           fare_amount > 0, total_amount > 0,
+           tip_amount >= 0, tip_amount < 50,
+           passenger_count > 0, passenger_count <= 6,
+           !is.na(PULocationID), !is.na(DOLocationID)) %>%
+    collect() %>%
+    # TLC times are NYC clock times with no zone; read them as UTC so the computer's own
+    # time zone cannot shift the hour
+    mutate(pickup  = with_tz(tpep_pickup_datetime, "UTC"),
+           dropoff = with_tz(tpep_dropoff_datetime, "UTC"),
+           duration_min = as.numeric(difftime(dropoff, pickup, units = "mins"))) %>%
+    filter(duration_min > 1, duration_min < 120) %>%
+    slice_sample(n = n) %>%
+    mutate(hour = hour(pickup), tip_rate = tip_amount / fare_amount)
+}
+
+# equal number of trips from each month (not weighted by monthly trip volume)
+build_sample <- function() {
+  dir.create(data_dir, showWarnings = FALSE)
+  options(timeout = max(600, getOption("timeout")))
+
+  zones <- read.csv(fetch(zone_url, file.path(data_dir, "taxi_zone_lookup.csv"))) %>%
+    select(PULocationID = LocationID, PUBorough = Borough)
+
+  set.seed(SEED)
+  lapply(MONTHS, sample_month, n = ceiling(SAMPLE_N / length(MONTHS))) %>%
+    bind_rows() %>%
+    left_join(zones, by = "PULocationID") %>%
+    write_parquet(sample_path)
+}
+
+if (!file.exists(sample_path)) build_sample()
+```
+
+## Feature engineering
+
+| Feature | Meaning |
+|---|---|
+| `is_airport` | Pickup at JFK or LaGuardia |
+| `log_distance` | Log of trip miles (floor of 0.1) |
+| `hour_f` | Pickup hour as a category |
+| `pre_tip` | Bill before tip: fare, surcharges, tolls |
+| `PUBorough` | Pickup borough |
+| `dist_bin` | Distance band, used for summaries |
+
+```{r features}
+taxi <- read_parquet(sample_path) %>%
+  mutate(
+    is_airport   = PULocationID %in% AIRPORTS,
+    log_distance = log(pmax(trip_distance, 0.1)),
+    hour_f       = factor(hour),
+    pre_tip      = total_amount - tip_amount,   # bill before tip: fare, surcharges, tolls
+    # zone lookup uses "Unknown" and "N/A" (outside NYC) for unmapped zones; treat both as Unknown
+    PUBorough    = factor(if_else(is.na(PUBorough) | PUBorough %in% c("", "N/A"), "Unknown", as.character(PUBorough))),
+    dist_bin     = cut(trip_distance, c(0, 1, 2, 5, 10, 20, Inf),
+                       labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+"))
+  )
+```
+
+## Leakage check
+
+If `total_amount` left out the tip on some trips, `pre_tip` would give the tip away.
+Those trips would tend to show a pre-tip bill below the fare.
+
+```{r leakage-check}
+n_below <- sum(taxi$pre_tip < taxi$fare_amount - 0.01)
+```
+
+**Result:** `r format(n_below, big.mark = ",")` of `r format(nrow(taxi), big.mark = ",")`
+trips have a pre-tip bill below the fare (expected: zero or near zero).
+
+# Insights
+
+```{r tip-summary}
+tip_summary <- function(df, ...) {
+  df %>%
+    group_by(...) %>%
+    summarise(n = n(),
+              mean_tip      = mean(tip_amount),
+              median_tip    = median(tip_amount),
+              mean_rate     = mean(tip_rate),
+              weighted_rate = sum(tip_amount) / sum(fare_amount),
+              .groups = "drop")
+}
+```
+
+## Airport vs non-airport
+
+```{r airport}
+by_airport <- tip_summary(taxi, is_airport)
+knitr::kable(by_airport, digits = 3)
+
+ggplot(taxi, aes(is_airport, tip_amount, fill = is_airport)) +
+  geom_boxplot(outlier.alpha = 0.08, show.legend = FALSE) +
+  coord_cartesian(ylim = c(0, 25)) +
+  scale_x_discrete(labels = c("Non-airport", "Airport")) +
+  labs(title = "Tip by pickup type", x = NULL, y = "Tip ($)")
+```
+
+## Distance: tip dollars vs tip rate
+
+```{r distance}
+by_dist <- tip_summary(taxi, dist_bin)
+knitr::kable(by_dist, digits = 3)
+
+rate_scale <- max(by_dist$mean_tip) / max(by_dist$mean_rate)
+
+ggplot(by_dist, aes(dist_bin)) +
+  geom_col(aes(y = mean_tip), fill = "steelblue") +
+  geom_line(aes(y = mean_rate * rate_scale, group = 1), colour = "darkred", linewidth = 1.1) +
+  scale_y_continuous("Mean tip ($), bars",
+                     sec.axis = sec_axis(~ . / rate_scale, name = "Mean tip rate, line")) +
+  labs(title = "Longer trips: tip dollars vs tip rate", x = "Miles")
+```
+
+## Time of day and borough
+
+```{r hour}
+knitr::kable(tip_summary(taxi, hour), digits = 3)
+
+by_hour <- taxi %>%
+  filter(PUBorough %in% c("Manhattan", "Queens", "Brooklyn")) %>%
+  tip_summary(PUBorough, hour) %>%
+  filter(n >= 100)
+
+ggplot(by_hour, aes(hour, mean_tip, colour = PUBorough)) +
+  geom_line() +
+  geom_point() +
+  labs(title = "Mean tip by pickup hour (cells with n >= 100)", x = "Hour",
+       y = "Mean tip ($)", colour = "Borough")
+```
+
+# Models
+
+## Fitting and scoring
+
+80/20 split. Training tips are capped where noted. Each model is scored against both
+raw and capped test tips, and predictions below zero are set to zero.
+
+```{r run-lm}
+run_lm <- function(name, formula, data, cap = TIP_CAP, seed = SEED) {
+  data <- na.omit(data[, all.vars(formula)])
+  set.seed(seed)
+  idx   <- sample(nrow(data), floor(0.8 * nrow(data)))
+  train <- data[idx, ]
+  test  <- data[-idx, ]
+  if ("PUBorough" %in% names(data)) test <- test[test$PUBorough %in% train$PUBorough, ]
+
+  train$tip_amount <- pmin(train$tip_amount, cap)
+  fit  <- lm(formula, data = train)
+  pred <- pmax(predict(fit, test), 0)   # a tip cannot be negative
+  rmse <- function(y) sqrt(mean((y - pred)^2))
+  mae  <- function(y) mean(abs(y - pred))
+  capped <- pmin(test$tip_amount, cap)
+
+  list(fit = fit, train = train, test = test,
+       scores = data.frame(model = name,
+                           rmse_raw = rmse(test$tip_amount), mae_raw = mae(test$tip_amount),
+                           rmse_capped = rmse(capped), mae_capped = mae(capped),
+                           train_r2 = summary(fit)$r.squared))
+}
+```
+
+## Model progression
+
+| Model | Change |
+|---|---|
+| 1 | Baseline |
+| 2 | Hour as a category, plus borough |
+| 3 | Quadratic log distance, training tips capped at $25 |
+| 4 | Non-airport trips only |
+| 5 | Adds fare (row 4 missed RMSE on raw test tips) |
+| 6 | Adds pre-tip total (row 5 missed on some full-year splits) |
+
+```{r models}
+f_base  <- tip_amount ~ log_distance + is_airport + hour + passenger_count + duration_min
+f_rich  <- tip_amount ~ log_distance + is_airport + hour_f + PUBorough + passenger_count + duration_min
+f_quad  <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + is_airport + hour_f + PUBorough +
+  passenger_count + duration_min
+f_na    <- update(f_quad, . ~ . - is_airport)    # non-airport trips
+f_fare  <- update(f_na, . ~ . + fare_amount)
+f_final <- update(f_na, . ~ . + pre_tip)
+
+nonair <- filter(taxi, !is_airport)
+final  <- run_lm("6. Final: non-airport + pre-tip total", f_final, nonair)
+scores <- bind_rows(
+  run_lm("1. Baseline", f_base, taxi, cap = Inf)$scores,
+  run_lm("2. + hour factor, borough", f_rich, taxi, cap = Inf)$scores,
+  run_lm("3. + quadratic distance", f_quad, taxi)$scores,
+  run_lm("4. Non-airport only", f_na, nonair)$scores,
+  run_lm("5. Non-airport + fare", f_fare, nonair)$scores,
+  final$scores
+) %>% arrange(model)
+
+knitr::kable(scores, digits = 3, caption = "Target: RMSE <= 2, MAE <= 1.5")
+```
+
+**Final model on raw test tips:** RMSE `r round(final$scores$rmse_raw, 3)`,
+MAE `r round(final$scores$mae_raw, 3)`. Target met:
+**`r ifelse(final$scores$rmse_raw <= 2 & final$scores$mae_raw <= 1.5, "yes", "no")`**.
+The final model covers non-airport pickups only.
+
+## Variable selection: stepwise regression
+
+A check on the hand-built model. Stepwise regression starts from an intercept-only model
+and, at each step, adds or drops the one predictor that lowers AIC the most. It stops when
+no single change helps. It runs on the **non-airport training split only** (same 80/20
+split and $`r TIP_CAP` cap as `run_lm()`), so the test trips play no part in the choice.
+To keep it fast it uses a random `r format(STEP_N, big.mark = ",")` of those training trips.
+
+Progress for each step is written to the console / knit log with the tag `[stepwise]`.
+
+```{r stepwise-setup}
+STEP_N <- 50000
+```
+
+```{r stepwise}
+step_vars <- c("tip_amount", "log_distance", "hour_f", "PUBorough", "passenger_count",
+               "duration_min", "fare_amount", "pre_tip")
+step_data <- na.omit(nonair[, step_vars])
+
+# same split as run_lm(), so this uses training trips only
+set.seed(SEED)
+step_idx   <- sample(nrow(step_data), floor(0.8 * nrow(step_data)))
+step_train <- step_data[step_idx, ]
+step_train$tip_amount <- pmin(step_train$tip_amount, TIP_CAP)
+set.seed(SEED)
+step_train <- step_train[sample(nrow(step_train), min(STEP_N, nrow(step_train))), ]
+step_train <- droplevels(step_train)
+
+step_upper <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + hour_f + PUBorough +
+  passenger_count + duration_min + fare_amount + pre_tip
+step_null  <- lm(tip_amount ~ 1, data = step_train)
+
+log_line("stepwise", "start: AIC, both directions, ", format(nrow(step_train), big.mark = ","),
+         " training trips, ", length(attr(terms(step_upper), "term.labels")), " candidate terms")
+log_line("stepwise", "step 0: intercept only, AIC = ", round(extractAIC(step_null)[2], 1))
+
+step_fit <- step(step_null, scope = list(lower = ~ 1, upper = step_upper),
+                 direction = "both", trace = 0)
+
+path <- step_fit$anova
+for (i in seq_len(nrow(path))[-1]) {
+  log_line("stepwise", "step ", i - 1, ": ", trimws(path$Step[i]),
+           ", AIC ", round(path$AIC[i - 1], 1), " -> ", round(path$AIC[i], 1),
+           " (", sprintf("%+.1f", path$AIC[i] - path$AIC[i - 1]), ")")
+}
+
+chosen  <- attr(terms(step_fit), "term.labels")
+dropped <- setdiff(attr(terms(step_upper), "term.labels"), chosen)
+log_line("stepwise", "done after ", nrow(path) - 1, " steps. kept: ", paste(chosen, collapse = ", "))
+log_line("stepwise", "left out: ", if (length(dropped)) paste(dropped, collapse = ", ") else "none")
+
+path_tbl <- data.frame(step = seq_len(nrow(path)) - 1,
+                       change = ifelse(trimws(path$Step) == "", "(intercept only)", trimws(path$Step)),
+                       AIC = path$AIC,
+                       AIC_change = c(NA, diff(path$AIC)))
+knitr::kable(path_tbl, digits = 1, caption = "Stepwise path (lower AIC is better)")
+
+final_terms <- attr(terms(f_final), "term.labels")
+knitr::kable(data.frame(
+  term     = union(final_terms, attr(terms(step_upper), "term.labels")),
+  stepwise = union(final_terms, attr(terms(step_upper), "term.labels")) %in% chosen,
+  final_model = union(final_terms, attr(terms(step_upper), "term.labels")) %in% final_terms
+), caption = "Terms kept by stepwise vs. the hand-built final model")
+
+# score the stepwise pick once on the raw test tips, the same way as the other models
+step_scores <- run_lm("Stepwise pick (AIC)", formula(step_fit), nonair)$scores
+log_line("stepwise", "test RMSE = ", round(step_scores$rmse_raw, 3),
+         ", MAE = ", round(step_scores$mae_raw, 3), " (final model: RMSE ",
+         round(final$scores$rmse_raw, 3), ", MAE ", round(final$scores$mae_raw, 3), ")")
+knitr::kable(bind_rows(final$scores, step_scores), digits = 3)
+```
+
+**How to read this.** With tens of thousands of trips, AIC tends to keep almost every term,
+because even tiny gains count. The useful part is the **order** of the path: the first few
+steps show which predictors carry most of the signal. Terms that only shave a little AIC
+near the end matter little in practice. If stepwise also keeps `fare_amount` next to
+`pre_tip`, expect a high VIF, since the pre-tip bill is mostly the fare.
+
+## Stability across splits
+
+Does the result depend on the split? Test error on raw tips over ten 80/20 splits.
+
+```{r split-check}
+split_check <- function(formula) {
+  bind_rows(lapply(1:10, function(s) run_lm("", formula, nonair, seed = s)$scores))
+}
+candidates <- list("5. + fare" = f_fare, "6. + pre-tip total" = f_final)
+
+stability <- bind_rows(lapply(candidates, split_check), .id = "candidate") %>%
+  group_by(candidate = factor(candidate, levels = names(candidates))) %>%
+  summarise(across(c(rmse_raw, mae_raw), list(min = min, mean = mean, max = max)),
+            .groups = "drop")
+
+knitr::kable(stability, digits = 3)
+```
+
+# Diagnostics (final model)
+
+## Residuals
+
+```{r residuals}
+set.seed(SEED)
+diag_df <- data.frame(fitted = fitted(final$fit), resid = residuals(final$fit)) %>%
+  slice_sample(n = 25000)
+
+ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_hline(yintercept = 0, colour = "firebrick") +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), se = FALSE) +
+  labs(title = "Residuals vs fitted (25k sample)", x = "Fitted ($)", y = "Residual ($)")
+```
+
+## Normality
+
+```{r qq}
+ggplot(diag_df, aes(sample = resid)) +
+  geom_qq(alpha = 0.25, size = 0.7) +
+  geom_qq_line(colour = "firebrick") +
+  labs(title = "Residual Q-Q (25k sample)", x = "Theoretical", y = "Sample")
+```
+
+## Influential points: Cook's distance
+
+Cook's distance measures how much the fitted model would move if one trip were dropped.
+The usual flag is D > 4/n. With this many trips, many points pass that line, so the real
+question is whether dropping them changes the model.
+
+```{r cooks}
+log_diag <- function(...) log_line("diagnostics", ...)
+fmt_p    <- function(p) format.pval(p, digits = 3, eps = 1e-16)
+
+train_fit <- final$fit
+n_train   <- nobs(train_fit)
+log_diag("Cook's distance: start, ", format(n_train, big.mark = ","), " training trips")
+cd        <- cooks.distance(train_fit)
+cd_cut    <- 4 / n_train
+flagged   <- cd > cd_cut
+
+cooks_tbl <- data.frame(
+  n_train        = n_train,
+  cutoff_4_over_n = cd_cut,
+  n_flagged      = sum(flagged),
+  pct_flagged    = 100 * mean(flagged),
+  max_cooks_d    = max(cd),
+  n_above_0.5    = sum(cd > 0.5)   # a common "worrying on its own" line
+)
+knitr::kable(cooks_tbl, digits = 5)
+log_diag("Cook's distance: ", format(sum(flagged), big.mark = ","), " trips above 4/n = ",
+         signif(cd_cut, 3), " (", round(100 * mean(flagged), 2), "%), max D = ",
+         signif(max(cd), 3), ", ", sum(cd > 0.5), " above 0.5")
+
+# refit without the flagged trips, then score both fits on the same raw test tips
+train_clean <- final$train[!flagged, ]
+train_clean$tip_amount <- pmin(train_clean$tip_amount, TIP_CAP)
+refit <- lm(formula(train_fit), data = train_clean)
+# score only test trips whose borough the fit has seen: dropping flagged trips can remove
+# every trip of a rare borough, and predict() fails on a level it never saw
+test_rmse <- function(fit) {
+  test <- final$test[final$test$PUBorough %in% fit$xlevels$PUBorough, ]
+  pred <- pmax(predict(fit, test), 0)
+  sqrt(mean((test$tip_amount - pred)^2))
+}
+knitr::kable(data.frame(fit = c("All training trips", "Flagged trips removed"),
+                        test_rmse_raw = c(test_rmse(train_fit), test_rmse(refit))),
+             digits = 3)
+log_diag("Cook's distance: test RMSE all trips = ", round(test_rmse(train_fit), 3),
+         ", flagged removed = ", round(test_rmse(refit), 3))
+
+coef_shift <- data.frame(term = names(coef(train_fit)),
+                         all_trips = coef(train_fit),
+                         without_flagged = coef(refit)[names(coef(train_fit))],
+                         row.names = NULL)
+knitr::kable(subset(coef_shift, !grepl("^hour_f", term)), digits = 3,
+             caption = "Coefficients with and without high-Cook's-distance trips (hour terms hidden)")
+
+cd_plot <- data.frame(index = seq_along(cd), cd = cd)
+ggplot(cd_plot, aes(index, cd)) +
+  geom_point(alpha = 0.3, size = 0.6) +
+  geom_hline(yintercept = cd_cut, colour = "firebrick", linetype = "dashed") +
+  labs(title = "Cook's distance by training trip", subtitle = "Dashed line: 4/n",
+       x = "Training row", y = "Cook's distance")
+```
+
+## Formal assumption tests
+
+```{r assumption-tests}
+library(lmtest)
+
+# Shapiro-Wilk accepts at most 5,000 values, so it runs on a random 5,000 residuals
+verdict <- function(p) if (p < 0.05) "REJECTED at 0.05" else "not rejected at 0.05"
+
+log_diag("Shapiro-Wilk: start, random 5,000 of ", format(n_train, big.mark = ","), " residuals")
+set.seed(SEED)
+sw <- shapiro.test(sample(residuals(train_fit), 5000))
+log_diag("Shapiro-Wilk: W = ", round(sw$statistic, 4), ", p = ", fmt_p(sw$p.value),
+         " -> normal residuals ", verdict(sw$p.value))
+
+log_diag("Breusch-Pagan: start")
+bp <- bptest(train_fit)                                   # constant spread?
+log_diag("Breusch-Pagan: BP = ", round(bp$statistic, 2), ", df = ", bp$parameter,
+         ", p = ", fmt_p(bp$p.value), " -> constant spread ", verdict(bp$p.value))
+
+log_diag("Ramsey RESET: start, powers 2 and 3 of fitted values")
+reset <- resettest(train_fit, power = 2:3, type = "fitted")  # missing curvature?
+log_diag("Ramsey RESET: F = ", round(reset$statistic, 2), ", df = ",
+         paste(reset$parameter, collapse = "/"), ", p = ", fmt_p(reset$p.value),
+         " -> linear form adequate ", verdict(reset$p.value))
+
+tests <- data.frame(
+  test      = c("Shapiro-Wilk (5,000 sampled residuals)", "Breusch-Pagan", "Ramsey RESET (fitted^2, fitted^3)"),
+  checks    = c("Residuals are normal", "Residual spread is constant", "Linear form is adequate"),
+  statistic = c(unname(sw$statistic), unname(bp$statistic), unname(reset$statistic)),
+  p_value   = c(sw$p.value, bp$p.value, reset$p.value)
+)
+tests$verdict <- ifelse(tests$p_value < 0.05, "Rejected", "Not rejected")
+knitr::kable(tests, digits = 4)
+```
+
+**How to read these.** With more than 100,000 training trips, these tests reject even
+tiny departures from the ideal, so a small p-value alone does not mean the model is
+useless. Read each one with its plot above:
+
+- **Shapiro-Wilk:** `r if (sw$p.value < 0.05) "residuals are not normal" else "no evidence against normal residuals"` (W = `r round(sw$statistic, 3)`). Point predictions and RMSE/MAE do not depend on normality, but bell-curve prediction intervals would be too narrow in the tails.
+- **Breusch-Pagan:** `r if (bp$p.value < 0.05) "residual spread changes with the predictors" else "no evidence that residual spread changes"`. Coefficients stay unbiased, but the usual standard errors and p-values are off, so the table below uses robust (HC3) standard errors.
+- **Ramsey RESET:** `r if (reset$p.value < 0.05) "some curvature is still missing from the model" else "no evidence of missing curvature"`. `r if (reset$p.value < 0.05) "Likely sources are interactions (for example distance by borough) or a nonlinear pre-tip effect. The model can still predict well on average, which the test RMSE and MAE measure directly." else ""`
+- **Cook's distance:** `r format(sum(flagged), big.mark = ",")` trips (`r round(100 * mean(flagged), 1)`%) pass 4/n, and `r sum(cd > 0.5)` pass 0.5. Dropping them changes test RMSE from `r round(test_rmse(train_fit), 3)` to `r round(test_rmse(refit), 3)`. If the coefficients and test error barely move, no small group of trips is driving the model, so they stay in.
+
+## Coefficients with robust standard errors
+
+Because Breusch-Pagan checks for uneven spread, coefficient p-values use
+heteroskedasticity-robust (HC3) standard errors.
+
+```{r robust-se}
+robust <- coeftest(train_fit, vcov. = sandwich::vcovHC(train_fit, type = "HC3"))
+robust_df <- data.frame(term = rownames(robust), unclass(robust), row.names = NULL, check.names = FALSE)
+knitr::kable(subset(robust_df, !grepl("^hour_f", term)), digits = 4,
+             caption = "Robust coefficients (hour terms hidden)")
+```
+
+## Collinearity and coefficients
+
+```{r vif-summary}
+car::vif(final$fit, type = "terms")
+summary(final$fit)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
