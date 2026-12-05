@@ -59,11 +59,9 @@ log_line <- function(tag, ...) cat(format(Sys.time(), "[%H:%M:%S] "), "[", tag, 
 
 ## Build the sample
 
-The first run downloads the monthly files. Later runs reuse the cached sample.
-One month is processed at a time, so only one month of trips is in memory.
+The first run downloads the monthly files. Later runs reuse the cached sample. One month is processed at a time, so only one month of trips is in memory.
 
-**Filters:** card payment, distance 0–50 miles, positive fare and total, tip $0–50,
-1–6 passengers, known pickup and dropoff zones, duration 1–120 minutes.
+**Filters:** card payment, distance 0–50 miles, positive fare and total, tip \$0–50, 1–6 passengers, known pickup and dropoff zones, duration 1–120 minutes.
 
 ```{r build-sample}
 fetch <- function(url, dest) {
@@ -122,14 +120,14 @@ if (!file.exists(sample_path)) build_sample()
 
 ## Feature engineering
 
-| Feature | Meaning |
-|---|---|
-| `is_airport` | Pickup at JFK or LaGuardia |
-| `log_distance` | Log of trip miles (floor of 0.1) |
-| `hour_f` | Pickup hour as a category |
-| `pre_tip` | Bill before tip: fare, surcharges, tolls |
-| `PUBorough` | Pickup borough |
-| `dist_bin` | Distance band, used for summaries |
+| Feature        | Meaning                                  |
+|----------------|------------------------------------------|
+| `is_airport`   | Pickup at JFK or LaGuardia               |
+| `log_distance` | Log of trip miles (floor of 0.1)         |
+| `hour_f`       | Pickup hour as a category                |
+| `pre_tip`      | Bill before tip: fare, surcharges, tolls |
+| `PUBorough`    | Pickup borough                           |
+| `dist_bin`     | Distance band, used for summaries        |
 
 ```{r features}
 taxi <- read_parquet(sample_path) %>%
@@ -147,15 +145,13 @@ taxi <- read_parquet(sample_path) %>%
 
 ## Leakage check
 
-If `total_amount` left out the tip on some trips, `pre_tip` would give the tip away.
-Those trips would tend to show a pre-tip bill below the fare.
+If `total_amount` left out the tip on some trips, `pre_tip` would give the tip away. Those trips would tend to show a pre-tip bill below the fare.
 
 ```{r leakage-check}
 n_below <- sum(taxi$pre_tip < taxi$fare_amount - 0.01)
 ```
 
-**Result:** `r format(n_below, big.mark = ",")` of `r format(nrow(taxi), big.mark = ",")`
-trips have a pre-tip bill below the fare (expected: zero or near zero).
+**Result:** `r format(n_below, big.mark = ",")` of `r format(nrow(taxi), big.mark = ",")` trips have a pre-tip bill below the fare (expected: zero or near zero).
 
 # Insights
 
@@ -222,8 +218,7 @@ ggplot(by_hour, aes(hour, mean_tip, colour = PUBorough)) +
 
 ## Fitting and scoring
 
-80/20 split. Training tips are capped where noted. Each model is scored against both
-raw and capped test tips, and predictions below zero are set to zero.
+80/20 split. Training tips are capped where noted. Each model is scored against both raw and capped test tips, and predictions below zero are set to zero.
 
 ```{r run-lm}
 run_lm <- function(name, formula, data, cap = TIP_CAP, seed = SEED) {
@@ -251,14 +246,14 @@ run_lm <- function(name, formula, data, cap = TIP_CAP, seed = SEED) {
 
 ## Model progression
 
-| Model | Change |
-|---|---|
-| 1 | Baseline |
-| 2 | Hour as a category, plus borough |
-| 3 | Quadratic log distance, training tips capped at $25 |
-| 4 | Non-airport trips only |
-| 5 | Adds fare (row 4 missed RMSE on raw test tips) |
-| 6 | Adds pre-tip total (row 5 missed on some full-year splits) |
+| Model | Change                                                     |
+|-------|------------------------------------------------------------|
+| 1     | Baseline                                                   |
+| 2     | Hour as a category, plus borough                           |
+| 3     | Quadratic log distance, training tips capped at \$25       |
+| 4     | Non-airport trips only                                     |
+| 5     | Adds fare (row 4 missed RMSE on raw test tips)             |
+| 6     | Adds pre-tip total (row 5 missed on some full-year splits) |
 
 ```{r models}
 f_base  <- tip_amount ~ log_distance + is_airport + hour + passenger_count + duration_min
@@ -283,18 +278,11 @@ scores <- bind_rows(
 knitr::kable(scores, digits = 3, caption = "Target: RMSE <= 2, MAE <= 1.5")
 ```
 
-**Final model on raw test tips:** RMSE `r round(final$scores$rmse_raw, 3)`,
-MAE `r round(final$scores$mae_raw, 3)`. Target met:
-**`r ifelse(final$scores$rmse_raw <= 2 & final$scores$mae_raw <= 1.5, "yes", "no")`**.
-The final model covers non-airport pickups only.
+**Final model on raw test tips:** RMSE `r round(final$scores$rmse_raw, 3)`, MAE `r round(final$scores$mae_raw, 3)`. Target met: **`r ifelse(final$scores$rmse_raw <= 2 & final$scores$mae_raw <= 1.5, "yes", "no")`**. The final model covers non-airport pickups only.
 
 ## Variable selection: stepwise regression
 
-A check on the hand-built model. Stepwise regression starts from an intercept-only model
-and, at each step, adds or drops the one predictor that lowers AIC the most. It stops when
-no single change helps. It runs on the **non-airport training split only** (same 80/20
-split and $`r TIP_CAP` cap as `run_lm()`), so the test trips play no part in the choice.
-To keep it fast it uses a random `r format(STEP_N, big.mark = ",")` of those training trips.
+A check on the hand-built model. Stepwise regression starts from an intercept-only model and, at each step, adds or drops the one predictor that lowers AIC the most. It stops when no single change helps. It runs on the **non-airport training split only** (same 80/20 split and \$`r TIP_CAP` cap as `run_lm()`), so the test trips play no part in the choice. To keep it fast it uses a random `r format(STEP_N, big.mark = ",")` of those training trips.
 
 Progress for each step is written to the console / knit log with the tag `[stepwise]`.
 
@@ -361,11 +349,7 @@ log_line("stepwise", "test RMSE = ", round(step_scores$rmse_raw, 3),
 knitr::kable(bind_rows(final$scores, step_scores), digits = 3)
 ```
 
-**How to read this.** With tens of thousands of trips, AIC tends to keep almost every term,
-because even tiny gains count. The useful part is the **order** of the path: the first few
-steps show which predictors carry most of the signal. Terms that only shave a little AIC
-near the end matter little in practice. If stepwise also keeps `fare_amount` next to
-`pre_tip`, expect a high VIF, since the pre-tip bill is mostly the fare.
+**How to read this.** With tens of thousands of trips, AIC tends to keep almost every term, because even tiny gains count. The useful part is the **order** of the path: the first few steps show which predictors carry most of the signal. Terms that only shave a little AIC near the end matter little in practice. If stepwise also keeps `fare_amount` next to `pre_tip`, expect a high VIF, since the pre-tip bill is mostly the fare.
 
 ## Stability across splits
 
@@ -412,9 +396,7 @@ ggplot(diag_df, aes(sample = resid)) +
 
 ## Influential points: Cook's distance
 
-Cook's distance measures how much the fitted model would move if one trip were dropped.
-The usual flag is D > 4/n. With this many trips, many points pass that line, so the real
-question is whether dropping them changes the model.
+Cook's distance measures how much the fitted model would move if one trip were dropped. The usual flag is D \> 4/n. With this many trips, many points pass that line, so the real question is whether dropping them changes the model.
 
 ```{r cooks}
 log_diag <- function(...) log_line("diagnostics", ...)
@@ -507,9 +489,7 @@ tests$verdict <- ifelse(tests$p_value < 0.05, "Rejected", "Not rejected")
 knitr::kable(tests, digits = 4)
 ```
 
-**How to read these.** With more than 100,000 training trips, these tests reject even
-tiny departures from the ideal, so a small p-value alone does not mean the model is
-useless. Read each one with its plot above:
+**How to read these.** With more than 100,000 training trips, these tests reject even tiny departures from the ideal, so a small p-value alone does not mean the model is useless. Read each one with its plot above:
 
 - **Shapiro-Wilk:** `r if (sw$p.value < 0.05) "residuals are not normal" else "no evidence against normal residuals"` (W = `r round(sw$statistic, 3)`). Point predictions and RMSE/MAE do not depend on normality, but bell-curve prediction intervals would be too narrow in the tails.
 - **Breusch-Pagan:** `r if (bp$p.value < 0.05) "residual spread changes with the predictors" else "no evidence that residual spread changes"`. Coefficients stay unbiased, but the usual standard errors and p-values are off, so the table below uses robust (HC3) standard errors.
@@ -518,8 +498,7 @@ useless. Read each one with its plot above:
 
 ## Coefficients with robust standard errors
 
-Because Breusch-Pagan checks for uneven spread, coefficient p-values use
-heteroskedasticity-robust (HC3) standard errors.
+Because Breusch-Pagan checks for uneven spread, coefficient p-values use heteroskedasticity-robust (HC3) standard errors.
 
 ```{r robust-se}
 robust <- coeftest(train_fit, vcov. = sandwich::vcovHC(train_fit, type = "HC3"))
