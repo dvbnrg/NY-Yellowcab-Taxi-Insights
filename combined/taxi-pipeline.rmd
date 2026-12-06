@@ -1,0 +1,917 @@
+---
+title: "End-to-End Pipeline: NYC Yellow Taxi Tips (2024)"
+subtitle: "DS 6306 Final Project: raw data to chat app, one ordered path"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+	toc: true
+	toc_float: true
+	number_sections: false
+	code_folding: show
+	theme: flatly
+params:
+  part1_dir: "Dave/Part 1 EDA and Modeling"
+  yj_dir: "YJ"
+  part2_dir: "Dave/Part 2 RAG and Chat"
+  combined_dir: "combined"
+  yj_mode: "auto"          # auto: read YJ outputs if present, else run if inputs exist | run | read | skip
+  yj_stage_data: true      # link Part 1's monthly files into the YJ folder so YJ can run
+  build_kb: false          # true: rebuild the Part 2 store (calls the Gemini embedding API)
+  kb_store: "nyc_taxi_insights_v2.ragnar.duckdb"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+					  fig.width = 9, fig.height = 5, fig.align = "center")
+```
+
+# How to use this file
+
+- **Place it at the repository root** and knit from there. knitr runs from the folder that
+  holds this file, and every path below is relative to the root.
+- **Part 1 is the reference path.** It runs end to end and stops with a clear error if
+  something it needs is missing.
+- **YJ and Part 2 steps are guarded.** If their inputs are missing, the step is skipped and
+  marked Partial or Open in the run summary at the end. Nothing fails silently.
+- **Two workstreams, two scopes.** Part 1 and YJ fit different populations and score on
+  different splits. Their headline numbers are never compared in this file.
+
+Status key: **Done** = runs and is reported; **Partial** = runs but a dependency or result is
+missing; **Open** = not done. Each step records the status *this run* found.
+
+```{r status-helpers}
+status_log <- data.frame(step = character(), workstream = character(),
+						 status = character(), note = character())
+set_status <- function(step, workstream, status, note = "") {
+  status_log <<- rbind(status_log, data.frame(step = step, workstream = workstream,
+											  status = status, note = note))
+  invisible(status)
+}
+# progress lines go to stderr, so they reach the console / knit log but not the HTML
+log_line <- function(tag, ...) cat(format(Sys.time(), "[%H:%M:%S] "), "[", tag, "] ", ...,
+								   "\n", sep = "", file = stderr())
+fmt_n <- function(x) format(x, big.mark = ",")
+```
+
+# Step 0: Environment and inputs
+
+| | |
+|---|---|
+| Source | All |
+| Needs | Part 1: `arrow`, `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car`. Part 2: `ragnar`, `ellmer`, `shiny`, `shinychat`, `bslib`, `DBI`, `duckdb`. YJ: `openxlsx` |
+| Secrets | `GEMINI_API_KEY` in `~/.Renviron` (Part 2 only). This file checks that it is set and never prints it |
+
+```{r step0-env}
+pkgs <- list(
+  "Part 1" = c("arrow", "dplyr", "lubridate", "ggplot2", "knitr", "rmarkdown",
+			   "lmtest", "sandwich", "car"),
+  "Part 2" = c("ragnar", "ellmer", "shiny", "shinychat", "bslib", "DBI", "duckdb",
+			   "S7", "stringr", "tibble"),
+  "YJ"     = c("openxlsx")
+)
+pkg_tbl <- do.call(rbind, lapply(names(pkgs), function(ws)
+  data.frame(workstream = ws, package = pkgs[[ws]],
+			 installed = vapply(pkgs[[ws]], requireNamespace, logical(1), quietly = TRUE),
+			 row.names = NULL)))
+knitr::kable(pkg_tbl)
+
+ok_part1 <- all(pkg_tbl$installed[pkg_tbl$workstream == "Part 1"])
+ok_part2 <- all(pkg_tbl$installed[pkg_tbl$workstream == "Part 2"])
+ok_yj    <- all(pkg_tbl$installed[pkg_tbl$workstream %in% c("Part 1", "YJ")])
+if (!ok_part1) stop("Part 1 packages missing: ",
+					paste(pkg_tbl$package[pkg_tbl$workstream == "Part 1" & !pkg_tbl$installed],
+						  collapse = ", "))
+
+# GOOGLE_API_KEY is accepted as a fallback, as in the Part 2 scripts
+if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
+  Sys.setenv(GEMINI_API_KEY = Sys.getenv("GOOGLE_API_KEY"))
+has_key <- nzchar(Sys.getenv("GEMINI_API_KEY"))
+
+for (d in c(params$part1_dir, params$yj_dir, params$part2_dir, params$combined_dir))
+  if (!dir.exists(d)) warning("Folder not found: ", d, " (is this file at the repo root?)")
+
+set_status("0. Environment", "Part 1", "Done")
+set_status("0. Environment", "Part 2",
+		   if (ok_part2 && has_key) "Done" else "Partial",
+		   paste0(if (!ok_part2) "packages missing; " else "",
+				  if (!has_key) "GEMINI_API_KEY not set" else ""))
+set_status("0. Environment", "YJ", if (ok_yj) "Done" else "Partial",
+		   if (!ok_yj) "openxlsx missing" else "")
+```
+
+**GEMINI_API_KEY set:** `r has_key`.
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(arrow)
+  library(dplyr)
+  library(lubridate)
+  library(ggplot2)
+})
+theme_set(theme_minimal())
+```
+
+```{r config}
+MONTHS   <- 1:12          # full year 2024
+SAMPLE_N <- 200000
+SEED     <- 42
+AIRPORTS <- c(132, 138)   # JFK, LaGuardia
+TIP_CAP  <- 25
+STEP_N   <- 50000         # stepwise subsample (Step 7)
+
+# Part 1 keeps its downloads and cached sample in its own folder, so this file and
+# taxi-tips.rmd share one cache
+data_dir    <- file.path(params$part1_dir, "taxi_data")
+sample_path <- file.path(data_dir, sprintf("sample_2024_v2_m%02d-%02d.parquet", min(MONTHS), max(MONTHS)))
+hf_url      <- "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main"
+zone_url    <- "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
+month_file  <- function(m) sprintf("yellow_tripdata_2024-%02d.parquet", m)
+
+# YJ works inside its own folder; these are its fixed output paths
+yj_cache_files <- file.path(params$yj_dir, "output_DS6306_EDA/rds",
+							c("train.rds", "valid.rds", "sealed_test.rds", "zones.rds", "eda_audit.rds"))
+yj_eda_tables  <- file.path(params$yj_dir, "output_DS6306_EDA_Final/eda_report_tables.rds")
+yj_reg_tables  <- file.path(params$yj_dir, "output_DS6306_Final_Simple_Regression/report_tables.rds")
+```
+
+# Step 1: Acquire raw data
+
+| | |
+|---|---|
+| Part 1 | Downloads the 2024 monthly Parquet files from Hugging Face on first run |
+| YJ | Expects `yellow_tripdata_2024-01…12.parquet` and `taxi_zone_lookup.csv` in its working folder; does not download |
+| Output | 12 monthly files |
+
+```{r step1-fetch}
+fetch <- function(url, dest) {
+  if (!file.exists(dest)) {
+	tmp <- paste0(dest, ".tmp")   # a failed download never leaves a half file behind
+	log_line("fetch", basename(dest))
+	stopifnot(download.file(url, tmp, mode = "wb", quiet = TRUE) == 0)
+	file.rename(tmp, dest)
+  }
+  dest
+}
+dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+options(timeout = max(600, getOption("timeout")))
+zone_path <- fetch(zone_url, file.path(data_dir, "taxi_zone_lookup.csv"))
+
+# A Git LFS pointer is a ~130-byte text file, not data. Count only real files.
+is_real_file <- function(p) file.exists(p) & file.size(p) > 1e6
+
+inventory <- data.frame(
+  month = month_file(MONTHS),
+  part1 = is_real_file(file.path(data_dir, month_file(MONTHS))),
+  yj    = is_real_file(file.path(params$yj_dir, month_file(MONTHS)))
+)
+yj_cache_ok <- all(file.exists(yj_cache_files))
+```
+
+```{r step1-yj-stage, eval = params$yj_stage_data && !yj_cache_ok && params$yj_mode != "skip"}
+# YJ cannot run until its folder holds all 12 months. Reuse Part 1's downloads:
+# fetch any missing month, then link it (or copy, where links are not allowed).
+for (m in MONTHS) {
+  src <- fetch(file.path(hf_url, month_file(m)), file.path(data_dir, month_file(m)))
+  dst <- file.path(params$yj_dir, month_file(m))
+  if (!is_real_file(dst)) {
+	if (file.exists(dst)) file.remove(dst)
+	if (!file.symlink(normalizePath(src), dst)) stopifnot(file.copy(src, dst))
+  }
+}
+yj_zone <- file.path(params$yj_dir, "taxi_zone_lookup.csv")
+if (!file.exists(yj_zone)) stopifnot(file.copy(zone_path, yj_zone))
+inventory$yj <- is_real_file(file.path(params$yj_dir, month_file(MONTHS)))
+```
+
+```{r step1-report}
+knitr::kable(inventory, caption = "Monthly files present (TRUE = real data, not a Git LFS pointer)")
+yj_inputs_ok <- all(inventory$yj) || yj_cache_ok
+set_status("1. Acquire raw data", "Part 1", "Done",
+		   paste(sum(inventory$part1), "of 12 months on disk; the rest download in Step 3 if the sample must be rebuilt"))
+set_status("1. Acquire raw data", "YJ", if (yj_inputs_ok) "Done" else "Partial",
+		   if (yj_cache_ok) "EDA cache present" else if (all(inventory$yj)) "12 files present" else
+			 "12 monthly files missing in YJ folder")
+```
+
+# Step 2: Clean and filter
+
+| Filter | Part 1 | YJ | Part 2 (January deck) |
+|---|---|---|---|
+| Pickup year and month match file | — | Yes | — |
+| Credit card (`payment_type = 1`) | Yes | Yes | Yes |
+| Standard metered rate (`RatecodeID = 1`) | — | Yes | — |
+| Required fields complete | — | Yes | — |
+| Duration | 1–120 min | — | ≤ 180 min |
+| Fare > 0, distance > 0 | Yes | Yes | Yes |
+
+Part 1 filters are applied month by month inside the sampler below (Step 3), so only one
+month of trips is in memory at a time. **Part 1 filters:** card payment, distance 0–50 miles,
+positive fare and total, tip $0–50, 1–6 passengers, known pickup and dropoff zones,
+duration 1–120 minutes. YJ's filters, with a removal audit per step, run inside its EDA
+script (Step 3).
+
+```{r step2-filter}
+clean_month <- function(path) {
+  open_dataset(path) %>%
+	select(tpep_pickup_datetime, tpep_dropoff_datetime, passenger_count, trip_distance,
+		   fare_amount, tip_amount, total_amount, payment_type, PULocationID, DOLocationID) %>%
+	filter(payment_type == 1,                     # card only: cash tips are not recorded
+		   trip_distance > 0, trip_distance < 50,
+		   fare_amount > 0, total_amount > 0,
+		   tip_amount >= 0, tip_amount < 50,
+		   passenger_count > 0, passenger_count <= 6,
+		   !is.na(PULocationID), !is.na(DOLocationID)) %>%
+	collect() %>%
+	# TLC times are NYC clock times with no zone; read them as UTC so the computer's own
+	# time zone cannot shift the hour
+	mutate(pickup  = with_tz(tpep_pickup_datetime, "UTC"),
+		   dropoff = with_tz(tpep_dropoff_datetime, "UTC"),
+		   duration_min = as.numeric(difftime(dropoff, pickup, units = "mins"))) %>%
+	filter(duration_min > 1, duration_min < 120)
+}
+set_status("2. Clean and filter", "Part 1", "Done")
+```
+
+# Step 3: Sample
+
+| | Part 1 | YJ | Part 2 |
+|---|---|---|---|
+| Size | 200,000 | 300,000 (25k per month) | 100,000 |
+| Method | Equal per month, seed 42 | Stratified by month, sampling-weighted | Random |
+| Output | `sample_2024_v2_m01-12.parquet` | `train.rds`, `valid.rds`, `sealed_test.rds`, `eda_audit.rds` | — |
+
+## Part 1 sample
+
+Built on first run, then reused. An equal number of trips from each month (not weighted by
+monthly volume).
+
+```{r step3-part1}
+sample_month <- function(m, n) {
+  path <- fetch(file.path(hf_url, month_file(m)), file.path(data_dir, month_file(m)))
+  log_line("sample", month_file(m))
+  gc()
+  clean_month(path) %>%
+	slice_sample(n = n) %>%
+	mutate(hour = hour(pickup), tip_rate = tip_amount / fare_amount)
+}
+
+build_sample <- function() {
+  zones <- read.csv(zone_path) %>% select(PULocationID = LocationID, PUBorough = Borough)
+  set.seed(SEED)
+  lapply(MONTHS, sample_month, n = ceiling(SAMPLE_N / length(MONTHS))) %>%
+	bind_rows() %>%
+	left_join(zones, by = "PULocationID") %>%
+	write_parquet(sample_path)
+}
+
+sample_was_cached <- file.exists(sample_path)
+if (!sample_was_cached) build_sample()
+set_status("3. Sample", "Part 1", "Done",
+		   if (sample_was_cached) "reused cached sample" else "sample rebuilt this run")
+```
+
+## YJ sample and EDA
+
+YJ's EDA script reads the 12 files, cleans them with a per-step audit, samples 25,000 trips
+per month and writes a 60/20/20 cache. Its test partition is sealed and never read here.
+In `auto` mode the script runs only when its outputs are missing and its inputs exist.
+
+```{r step3-yj-decide}
+yj_eda_done <- file.exists(yj_eda_tables)
+run_yj_eda <- ok_yj && params$yj_mode != "skip" && params$yj_mode != "read" &&
+  (params$yj_mode == "run" || !yj_eda_done) && yj_inputs_ok
+```
+
+```{r step3-yj-run, eval = run_yj_eda, results = "hide", fig.show = "hide"}
+# runs YJ's own script, unchanged, inside its folder and its own environment
+log_line("yj", "running DS6306_Final_Project_EDA.R")
+source(file.path(params$yj_dir, "DS6306_Final_Project_EDA.R"), chdir = TRUE, local = new.env())
+```
+
+```{r step3-yj-status}
+yj_cache_ok <- all(file.exists(yj_cache_files))
+yj_eda_done <- file.exists(yj_eda_tables)
+set_status("3. Sample", "YJ",
+		   if (yj_cache_ok && yj_eda_done) "Done" else "Partial",
+		   if (!yj_cache_ok) "EDA cache not built (needs the 12 monthly files)" else
+			 if (!yj_eda_done) "cache present, EDA tables missing" else "")
+if (yj_cache_ok) {
+  yj_audit <- readRDS(yj_cache_files[5])
+  knitr::kable(yj_audit$cleansing, digits = 2, caption = "YJ: records removed per cleaning step")
+}
+```
+
+# Step 4: Features
+
+| Feature | Part 1 | YJ |
+|---|---|---|
+| Distance | `log_distance`, quadratic | Not used |
+| Airport flag | Yes (JFK, LaGuardia) | Descriptive only |
+| Hour and day | Yes | Descriptive; not a model input |
+| Borough | Yes (`PUBorough`) | Not used |
+| Duration | Yes | Not used |
+| Pre-tip total | Yes (fare + surcharges + tolls) | Yes; the only model predictor |
+
+```{r step4-features}
+taxi <- read_parquet(sample_path) %>%
+  mutate(
+	is_airport   = PULocationID %in% AIRPORTS,
+	log_distance = log(pmax(trip_distance, 0.1)),
+	hour_f       = factor(hour),
+	pre_tip      = total_amount - tip_amount,   # bill before tip: fare, surcharges, tolls
+	# zone lookup uses "Unknown" and "N/A" (outside NYC) for unmapped zones; treat both as Unknown
+	PUBorough    = factor(if_else(is.na(PUBorough) | PUBorough %in% c("", "N/A"),
+								  "Unknown", as.character(PUBorough))),
+	dist_bin     = cut(trip_distance, c(0, 1, 2, 5, 10, 20, Inf),
+					   labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+"))
+  )
+```
+
+**Leakage check (Part 1).** If `total_amount` left out the tip on some trips, `pre_tip` would
+give the tip away. Those trips would show a pre-tip bill below the fare.
+
+```{r step4-leakage}
+n_below <- sum(taxi$pre_tip < taxi$fare_amount - 0.01)
+set_status("4. Features", "Part 1", if (n_below == 0) "Done" else "Partial",
+		   paste(fmt_n(n_below), "of", fmt_n(nrow(taxi)), "trips have pre-tip below fare"))
+# YJ rebuilds its pre-tip fare from the fare components and checks it inside its scripts
+set_status("4. Features", "YJ", if (yj_cache_ok) "Done" else "Partial",
+		   if (yj_cache_ok) "fare reconstruction verified in YJ's script" else "needs YJ cache")
+```
+
+**Result:** `r fmt_n(n_below)` of `r fmt_n(nrow(taxi))` trips have a pre-tip bill below the
+fare (expected: zero).
+
+# Step 5: Exploratory insights
+
+```{r step5-helper}
+tip_summary <- function(df, ...) {
+  df %>%
+	group_by(...) %>%
+	summarise(n = n(),
+			  mean_tip      = mean(tip_amount),
+			  median_tip    = median(tip_amount),
+			  mean_rate     = mean(tip_rate),
+			  weighted_rate = sum(tip_amount) / sum(fare_amount),
+			  .groups = "drop")
+}
+```
+
+Two tip rates appear below. `mean_rate` is the average of each trip's tip ÷ fare.
+`weighted_rate` is total tips ÷ total fares. They differ, so compare rates of the same kind.
+
+## Airport vs non-airport (Part 1)
+
+```{r step5-airport}
+by_airport <- tip_summary(taxi, is_airport)
+knitr::kable(by_airport, digits = 3)
+
+ggplot(taxi, aes(is_airport, tip_amount, fill = is_airport)) +
+  geom_boxplot(outlier.alpha = 0.08, show.legend = FALSE) +
+  coord_cartesian(ylim = c(0, 25)) +
+  scale_x_discrete(labels = c("Non-airport", "Airport")) +
+  labs(title = "Tip by pickup type", x = NULL, y = "Tip ($)")
+```
+
+## Distance: tip dollars vs tip rate (Part 1)
+
+```{r step5-distance}
+by_dist <- tip_summary(taxi, dist_bin)
+knitr::kable(by_dist, digits = 3)
+
+rate_scale <- max(by_dist$mean_tip) / max(by_dist$mean_rate)
+ggplot(by_dist, aes(dist_bin)) +
+  geom_col(aes(y = mean_tip), fill = "steelblue") +
+  geom_line(aes(y = mean_rate * rate_scale, group = 1), colour = "darkred", linewidth = 1.1) +
+  scale_y_continuous("Mean tip ($), bars",
+					 sec.axis = sec_axis(~ . / rate_scale, name = "Mean tip rate, line")) +
+  labs(title = "Longer trips: tip dollars vs tip rate", x = "Miles")
+```
+
+## Hour and borough (Part 1)
+
+```{r step5-hour}
+knitr::kable(tip_summary(taxi, hour), digits = 3)
+
+by_hour <- taxi %>%
+  filter(PUBorough %in% c("Manhattan", "Queens", "Brooklyn")) %>%
+  tip_summary(PUBorough, hour) %>%
+  filter(n >= 100)
+
+ggplot(by_hour, aes(hour, mean_tip, colour = PUBorough)) +
+  geom_line() +
+  geom_point() +
+  labs(title = "Mean tip by pickup hour (cells with n >= 100)", x = "Hour",
+	   y = "Mean tip ($)", colour = "Borough")
+```
+
+## Fare level and late-night zero tips (YJ)
+
+From YJ's EDA tables, weighted by monthly trip volume. Shown as YJ wrote them.
+
+```{r step5-yj, eval = yj_eda_done}
+yj_eda <- readRDS(yj_eda_tables)
+yj_beh <- yj_eda[["Tipping Behavior"]]
+knitr::kable(yj_beh$Fare_Band, digits = 3, caption = "YJ: tipping by fare band")
+knitr::kable(yj_beh$Time_and_Day, digits = 3, caption = "YJ: tipping by time period and day type")
+```
+
+```{r step5-status}
+set_status("5. Exploratory insights", "Part 1", "Done")
+set_status("5. Exploratory insights", "YJ", if (yj_eda_done) "Done" else "Partial",
+		   if (!yj_eda_done) "YJ EDA tables not available this run" else "")
+```
+
+`r if (!yj_eda_done) "**YJ insights skipped:** its EDA outputs are not available. The reconciled YJ figures are in combined/combined_insights.md."`
+
+# Step 6: Baseline and model progression (Part 1)
+
+80/20 split. Training tips are capped where noted. Each model is scored against raw and capped
+test tips, and predictions below zero are set to zero.
+
+```{r step6-run-lm}
+run_lm <- function(name, formula, data, cap = TIP_CAP, seed = SEED) {
+  data <- na.omit(data[, all.vars(formula)])
+  set.seed(seed)
+  idx   <- sample(nrow(data), floor(0.8 * nrow(data)))
+  train <- data[idx, ]
+  test  <- data[-idx, ]
+  if ("PUBorough" %in% names(data)) test <- test[test$PUBorough %in% train$PUBorough, ]
+
+  train$tip_amount <- pmin(train$tip_amount, cap)
+  fit  <- lm(formula, data = train)
+  pred <- pmax(predict(fit, test), 0)   # a tip cannot be negative
+  rmse <- function(y) sqrt(mean((y - pred)^2))
+  mae  <- function(y) mean(abs(y - pred))
+  capped <- pmin(test$tip_amount, cap)
+
+  list(fit = fit, train = train, test = test,
+	   scores = data.frame(model = name,
+						   rmse_raw = rmse(test$tip_amount), mae_raw = mae(test$tip_amount),
+						   rmse_capped = rmse(capped), mae_capped = mae(capped),
+						   train_r2 = summary(fit)$r.squared))
+}
+```
+
+| Model | Change |
+|---|---|
+| 1 | Baseline |
+| 2 | Hour as a category, plus borough |
+| 3 | Quadratic log distance, training tips capped at $25 |
+| 4 | Non-airport trips only |
+| 5 | Adds fare |
+| 6 | Adds pre-tip total (final) |
+
+```{r step6-models}
+f_base  <- tip_amount ~ log_distance + is_airport + hour + passenger_count + duration_min
+f_rich  <- tip_amount ~ log_distance + is_airport + hour_f + PUBorough + passenger_count + duration_min
+f_quad  <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + is_airport + hour_f + PUBorough +
+  passenger_count + duration_min
+f_na    <- update(f_quad, . ~ . - is_airport)    # non-airport trips
+f_fare  <- update(f_na, . ~ . + fare_amount)
+f_final <- update(f_na, . ~ . + pre_tip)
+
+nonair <- filter(taxi, !is_airport)
+final  <- run_lm("6. + pre-tip total (final)", f_final, nonair)
+scores <- bind_rows(
+  run_lm("1. Baseline", f_base, taxi, cap = Inf)$scores,
+  run_lm("2. + hour factor, borough", f_rich, taxi, cap = Inf)$scores,
+  run_lm("3. + quadratic distance", f_quad, taxi)$scores,
+  run_lm("4. Non-airport only", f_na, nonair)$scores,
+  run_lm("5. + fare", f_fare, nonair)$scores,
+  final$scores
+) %>% arrange(model)
+
+# reference run from the spec / README, to flag a drift in data or code
+reference <- data.frame(model = scores$model,
+						ref_rmse = c(2.739, 2.662, 2.539, 2.174, 1.995, 1.949),
+						ref_mae  = c(1.554, 1.501, 1.451, 1.257, 1.179, 1.155))
+scores <- left_join(scores, reference, by = "model") %>%
+  mutate(matches_reference = abs(rmse_raw - ref_rmse) < 0.005 & abs(mae_raw - ref_mae) < 0.005)
+knitr::kable(scores, digits = 3, caption = "Target: RMSE <= 2, MAE <= 1.5 (raw test tips)")
+
+target_met <- final$scores$rmse_raw <= 2 && final$scores$mae_raw <= 1.5
+set_status("6. Model progression", "Part 1", if (target_met) "Done" else "Partial",
+		   paste0("final RMSE ", round(final$scores$rmse_raw, 3), ", MAE ",
+				  round(final$scores$mae_raw, 3),
+				  if (!all(scores$matches_reference)) "; differs from reference run" else ""))
+```
+
+**Caveat:** each step was compared on the same test split, so the final test score is slightly
+optimistic. Step 7's stability check is the guard against that.
+
+# Step 7: Variable selection and stability (Part 1)
+
+## Stepwise AIC
+
+Starts from an intercept-only model and, at each step, adds or drops the one predictor that
+lowers AIC most. It runs on the **non-airport training split only** (same 80/20 split and
+$`r TIP_CAP` cap), so test trips play no part. It uses a random `r fmt_n(STEP_N)` of those
+training trips. Passenger count is left out of the candidates on purpose.
+
+```{r step7-stepwise}
+step_vars <- c("tip_amount", "log_distance", "hour_f", "PUBorough",
+			   "duration_min", "fare_amount", "pre_tip")
+step_data <- na.omit(nonair[, step_vars])
+
+set.seed(SEED)   # same split as run_lm()
+step_idx   <- sample(nrow(step_data), floor(0.8 * nrow(step_data)))
+step_train <- step_data[step_idx, ]
+step_train$tip_amount <- pmin(step_train$tip_amount, TIP_CAP)
+set.seed(SEED)
+step_train <- droplevels(step_train[sample(nrow(step_train), min(STEP_N, nrow(step_train))), ])
+
+step_upper <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + hour_f + PUBorough +
+  duration_min + fare_amount + pre_tip
+step_null  <- lm(tip_amount ~ 1, data = step_train)
+log_line("stepwise", "start: ", fmt_n(nrow(step_train)), " training trips")
+step_fit <- step(step_null, scope = list(lower = ~ 1, upper = step_upper),
+				 direction = "both", trace = 0)
+
+path <- step_fit$anova
+knitr::kable(data.frame(step = seq_len(nrow(path)) - 1,
+						change = ifelse(trimws(path$Step) == "", "(intercept only)", trimws(path$Step)),
+						AIC = path$AIC, AIC_change = c(NA, diff(path$AIC))),
+			 digits = 1, caption = "Stepwise path (lower AIC is better)")
+
+step_scores <- run_lm("Stepwise pick (AIC)", formula(step_fit), nonair)$scores
+knitr::kable(bind_rows(final$scores, step_scores), digits = 3)
+```
+
+With this many trips AIC keeps almost every term. The **order** of the path is the useful
+part: the first few steps carry most of the signal.
+
+## Stability across splits
+
+```{r step7-stability}
+split_check <- function(formula)
+  bind_rows(lapply(1:10, function(s) run_lm("", formula, nonair, seed = s)$scores))
+candidates <- list("5. + fare" = f_fare, "6. + pre-tip total" = f_final)
+
+stability <- bind_rows(lapply(candidates, split_check), .id = "candidate") %>%
+  group_by(candidate = factor(candidate, levels = names(candidates))) %>%
+  summarise(across(c(rmse_raw, mae_raw), list(min = min, mean = mean, max = max)),
+			.groups = "drop")
+knitr::kable(stability, digits = 3, caption = "Raw test error over ten 80/20 splits")
+final_stab <- stability[stability$candidate == "6. + pre-tip total", ]
+set_status("7. Selection and stability", "Part 1", "Done",
+		   paste0("final RMSE over 10 splits: ", round(final_stab$rmse_raw_min, 3), " to ",
+				  round(final_stab$rmse_raw_max, 3)))
+```
+
+# Step 8: Final model and diagnostics
+
+## Part 1 final
+
+Non-airport, tips capped at $25 in training:
+`poly(log_distance, 2) + hour_f + PUBorough + passenger_count + duration_min + pre_tip`.
+
+```{r step8-residuals}
+train_fit <- final$fit
+n_train   <- nobs(train_fit)
+set.seed(SEED)
+diag_df <- data.frame(fitted = fitted(train_fit), resid = residuals(train_fit)) %>%
+  slice_sample(n = min(25000, n_train))
+
+ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_hline(yintercept = 0, colour = "firebrick") +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), se = FALSE) +
+  labs(title = "Residuals vs fitted (25k sample)", x = "Fitted ($)", y = "Residual ($)")
+
+ggplot(diag_df, aes(sample = resid)) +
+  geom_qq(alpha = 0.25, size = 0.7) +
+  geom_qq_line(colour = "firebrick") +
+  labs(title = "Residual Q-Q (25k sample)", x = "Theoretical", y = "Sample")
+```
+
+**Cook's distance.** Flag trips above 4/n, refit without them, and score both fits on the
+same test trips.
+
+```{r step8-cooks}
+cd      <- cooks.distance(train_fit)
+cd_cut  <- 4 / n_train
+flagged <- cd > cd_cut
+
+train_clean <- final$train[!flagged, ]
+refit <- lm(formula(train_fit), data = train_clean)
+# score only test trips whose borough the fit has seen: dropping flagged trips can remove
+# every trip of a rare borough, and predict() fails on a level it never saw
+test_rmse <- function(fit) {
+  test <- final$test[final$test$PUBorough %in% fit$xlevels$PUBorough, ]
+  sqrt(mean((test$tip_amount - pmax(predict(fit, test), 0))^2))
+}
+cooks_tbl <- data.frame(n_train = n_train, cutoff_4_over_n = cd_cut,
+						n_flagged = sum(flagged), pct_flagged = 100 * mean(flagged),
+						max_cooks_d = max(cd),
+						test_rmse_all = test_rmse(train_fit),
+						test_rmse_without_flagged = test_rmse(refit))
+knitr::kable(cooks_tbl, digits = 4)
+```
+
+**Assumption tests.** With 100,000+ training trips these reject tiny departures, so read each
+with its plot.
+
+```{r step8-tests}
+library(lmtest)
+set.seed(SEED)
+sw    <- shapiro.test(sample(residuals(train_fit), min(5000, n_train)))  # max 5,000 values
+bp    <- bptest(train_fit)                                              # constant spread?
+reset <- resettest(train_fit, power = 2:3, type = "fitted")             # missing curvature?
+
+tests <- data.frame(
+  test    = c("Shapiro-Wilk (5,000 residuals)", "Breusch-Pagan", "Ramsey RESET"),
+  checks  = c("Residuals are normal", "Residual spread is constant", "Linear form is adequate"),
+  statistic = c(unname(sw$statistic), unname(bp$statistic), unname(reset$statistic)),
+  p_value = c(sw$p.value, bp$p.value, reset$p.value))
+tests$verdict <- ifelse(tests$p_value < 0.05, "Rejected", "Not rejected")
+knitr::kable(tests, digits = 4)
+```
+
+Point predictions and RMSE/MAE do not need normal residuals. Uneven spread (Breusch-Pagan)
+makes the usual standard errors wrong, so coefficients below use robust HC3 errors.
+
+```{r step8-robust-vif}
+robust <- coeftest(train_fit, vcov. = sandwich::vcovHC(train_fit, type = "HC3"))
+robust_df <- data.frame(term = rownames(robust), unclass(robust), row.names = NULL, check.names = FALSE)
+knitr::kable(subset(robust_df, !grepl("^hour_f", term)), digits = 4,
+			 caption = "Robust coefficients (hour terms hidden)")
+car::vif(train_fit, type = "terms")
+set_status("8. Final model and diagnostics", "Part 1", "Done")
+```
+
+## YJ final
+
+`tip_amount ~ pre_tip_amount`, scope pre-tip fare ≤ $20. Validation, repeated five-fold
+cross-validation and Cook's distance sensitivity run inside YJ's regression script. In `auto`
+mode it runs only when its results are missing and the EDA cache exists. It never opens the
+sealed test partition.
+
+```{r step8-yj-decide}
+yj_reg_done <- file.exists(yj_reg_tables)
+run_yj_reg <- ok_yj && yj_cache_ok && params$yj_mode != "skip" && params$yj_mode != "read" &&
+  (params$yj_mode == "run" || !yj_reg_done)
+```
+
+```{r step8-yj-run, eval = run_yj_reg, results = "hide"}
+log_line("yj", "running DS6306_Final_Simple_Regression.R")
+source(file.path(params$yj_dir, "DS6306_Final_Simple_Regression.R"), chdir = TRUE, local = new.env())
+```
+
+```{r step8-yj-read, results = "asis"}
+yj_reg_done <- file.exists(yj_reg_tables)
+yj_head <- NULL
+if (yj_reg_done) {
+  yj_val  <- readRDS(yj_reg_tables)$Validation
+  yj_perf <- yj_val$Performance
+  print(knitr::kable(yj_perf[, c("Model", "Partition", "Weighting", "N", "RMSE", "MAE", "Both_PASS")],
+					 digits = 3, caption = "YJ: performance")); cat("\n\n")
+  print(knitr::kable(yj_val$CV_Summary, digits = 3, caption = "YJ: repeated 5-fold CV (training data)")); cat("\n\n")
+  print(knitr::kable(yj_val$Cook_Sensitivity[, c("Case", "Removed", "RMSE", "Delta_RMSE")],
+					 digits = 3, caption = "YJ: Cook's distance sensitivity")); cat("\n\n")
+  yj_head <- subset(yj_perf, Model == "OLS" & Partition == "Existing Validation" &
+					  Weighting == "Unweighted")
+  yj_notes <- yj_val$Notes$Note
+  yj_holdout_done <- any(yj_perf$Partition == "New holdout")
+} else {
+  yj_holdout_done <- FALSE
+}
+set_status("8. Final model and diagnostics", "YJ",
+		   if (yj_reg_done && yj_holdout_done) "Done" else "Partial",
+		   if (!yj_reg_done) "YJ regression results not available this run" else
+			 if (!yj_holdout_done) "final test Open: no independent holdout supplied" else "")
+```
+
+**YJ final test: `r if (yj_holdout_done) "evaluated on a new holdout" else "Open"`.**
+`r if (!yj_holdout_done) "YJ's validation split was inspected during development, so its score is not an independent test. A separately sourced 2024 holdout is needed (set NEW_HOLDOUT and HOLDOUT_PROVENANCE in YJ's script)."`
+
+# Step 9: Final numbers and claims
+
+```{r step9-headline}
+headline <- data.frame(
+  workstream = c("Part 1", "YJ"),
+  scope   = c("Non-airport, all fares", "Pre-tip fare <= $20"),
+  split   = c("20% test split", "Validation split"),
+  RMSE    = c(final$scores$rmse_raw, if (!is.null(yj_head)) yj_head$RMSE else NA),
+  MAE     = c(final$scores$mae_raw,  if (!is.null(yj_head)) yj_head$MAE  else NA),
+  caveat  = c("Model steps were compared on the test split",
+			  "Scope chosen during exploration; no independent holdout"))
+knitr::kable(headline, digits = 3)
+set_status("9. Final numbers", "Part 1", "Done")
+set_status("9. Final numbers", "YJ", if (!is.null(yj_head)) "Done" else "Partial",
+		   if (is.null(yj_head)) "YJ numbers not available this run" else "with caveats")
+```
+
+**Do not compare these two rows.** They cover different trips (YJ's ≤ $20 fares are the
+easier, lower-tip end) and different splits. YJ's lower RMSE does not mean a better model on
+the same trips.
+
+# Step 10: Knowledge base for the chat app (Part 2)
+
+The app's current sources are out of date: the deck covers January only, and
+`Insights_and_Diagnostics.md` is an older run (RMSE 1.974). The new sources are
+`combined/combined_insights.md` plus a fresh file of Part 1 final numbers, written below
+from this run's results.
+
+```{r step10-kb-file}
+kb_dir  <- file.path(params$part2_dir, "kb")
+kb_file <- file.path(kb_dir, "part1_final_numbers.md")
+dir.create(kb_dir, showWarnings = FALSE, recursive = TRUE)
+
+pct <- function(x) sprintf("%.1f%%", 100 * x)
+air <- by_airport
+# sentences follow this run's numbers, not the expected story
+air_more_dollars  <- air$mean_tip[air$is_airport]  > air$mean_tip[!air$is_airport]
+air_lower_rate    <- air$mean_rate[air$is_airport] < air$mean_rate[!air$is_airport]
+dist_more_dollars <- tail(by_dist$mean_tip, 1)  > by_dist$mean_tip[1]
+dist_lower_rate   <- tail(by_dist$mean_rate, 1) < by_dist$mean_rate[1]
+kb_lines <- c(
+  "# Part 1 final numbers (2024, credit card trips)",
+  "",
+  paste0("Generated by pipeline.Rmd on ", Sys.Date(), ". Sample: ", fmt_n(nrow(taxi)),
+		 " trips, equal per month, seed ", SEED, "."),
+  "",
+  "## Insight 1: airport vs non-airport",
+  "",
+  paste0("- Non-airport: mean tip $", sprintf("%.2f", air$mean_tip[!air$is_airport]),
+		 ", mean tip rate ", pct(air$mean_rate[!air$is_airport]),
+		 " (n = ", fmt_n(air$n[!air$is_airport]), ")."),
+  paste0("- Airport (JFK, LaGuardia): mean tip $", sprintf("%.2f", air$mean_tip[air$is_airport]),
+		 ", mean tip rate ", pct(air$mean_rate[air$is_airport]),
+		 " (n = ", fmt_n(air$n[air$is_airport]), ")."),
+  paste0("- Airport trips tip ", if (air_more_dollars) "more" else "fewer",
+		 " dollars and ", if (air_lower_rate) "a smaller" else "a larger", " share of the fare."),
+  "",
+  "## Insight 2: distance",
+  "",
+  paste0("- ", by_dist$dist_bin, " miles: mean tip $", sprintf("%.2f", by_dist$mean_tip),
+		 ", mean tip rate ", pct(by_dist$mean_rate), "."),
+  paste0("- From the shortest to the longest band, the mean tip ",
+		 if (dist_more_dollars) "rises" else "falls", " and the mean tip rate ",
+		 if (dist_lower_rate) "falls." else "rises."),
+  "",
+  "## Prediction model (Part 1 final)",
+  "",
+  "- Scope: non-airport pickups only. Training tips capped at $25. Predictions below zero set to zero.",
+  "- Formula: tip_amount ~ poly(log_distance, 2) + hour_f + PUBorough + passenger_count + duration_min + pre_tip",
+  paste0("- Held-out test (raw tips): RMSE ", round(final$scores$rmse_raw, 3),
+		 ", MAE ", round(final$scores$mae_raw, 3), ". Targets RMSE <= 2 and MAE <= 1.5: ",
+		 if (target_met) "met." else "not met."),
+  paste0("- Over ten random 80/20 splits, RMSE ranged from ", round(final_stab$rmse_raw_min, 3),
+		 " to ", round(final_stab$rmse_raw_max, 3), "."),
+  "- Model steps were compared on the test split, so the test score is slightly optimistic.",
+  "",
+  "## Diagnostics (Part 1 final)",
+  "",
+  paste0("- ", tests$test, ": ", tolower(tests$verdict), " (p = ", signif(tests$p_value, 3), ")."),
+  paste0("- Cook's distance: ", fmt_n(sum(flagged)), " training trips above 4/n. Removing them moves test RMSE from ",
+		 round(cooks_tbl$test_rmse_all, 3), " to ", round(cooks_tbl$test_rmse_without_flagged, 3), "."),
+  "- Coefficient p-values use robust (HC3) standard errors.",
+  "",
+  "## Not comparable",
+  "",
+  "- YJ's model (tip ~ pre-tip fare, fares <= $20) is scored on a different, narrower population and split. Do not compare its RMSE with Part 1's."
+)
+writeLines(kb_lines, kb_file)
+kb_sources <- c(file.path(params$combined_dir, "combined_insights.md"), kb_file)
+knitr::kable(data.frame(source = kb_sources, present = file.exists(kb_sources)))
+```
+
+**Rebuild the store** (only when `build_kb: true`; calls the Gemini embedding API). Chunking
+follows `rebuild_and_verify_store.R`: by heading, top four chunks per question. It writes to a
+new store file (`r params$kb_store`) so the working app keeps its current store until you
+switch `store_path` in `app.R`.
+
+```{r step10-build, eval = params$build_kb && ok_part2 && has_key && all(file.exists(kb_sources))}
+suppressPackageStartupMessages({ library(ragnar); library(stringr); library(tibble) })
+store_path <- file.path(params$part2_dir, params$kb_store)
+if (file.exists(store_path)) stop("Store already exists: ", store_path,
+								  ". Delete it or choose a new kb_store name.")
+
+ingest_md <- function(path) {
+  doc <- read_as_markdown(path)
+  ch  <- markdown_chunk(doc, target_size = NULL, target_overlap = 0,
+						segment_by_heading_levels = c(1, 2, 3), context = TRUE, text = TRUE)
+  as_tibble(ch) |>
+	mutate(context = coalesce(as.character(context), ""),
+		   clean   = str_squish(coalesce(as.character(text), ""))) |>
+	filter(nzchar(clean)) |>
+	mutate(text = paste0("[Scope: 2024 NYC Yellow Taxi | Payment: Credit Card | Source: ",
+						 basename(path), "]\n", clean),
+		   source_file = basename(path)) |>
+	select(context, text, source_file)
+}
+chunks <- bind_rows(lapply(kb_sources, ingest_md))
+log_line("kb", nrow(chunks), " chunks")
+
+store <- ragnar_store_create(
+  location = store_path,
+  embed = ragnar::embed_google_gemini(model = "gemini-embedding-001", task_type = "RETRIEVAL_DOCUMENT"),
+  extra_cols = tibble(source_file = character()),
+  name = "nyc_taxi_knowledge", title = "2024 NYC Yellow Taxi Tipping Insights (current)",
+  version = 1)
+ragnar_store_insert(store, chunks)
+ragnar_store_build_index(store)
+
+# retrieval check: does the top-4 contain the expected fact? (hit rate, one metric for RAG evaluation)
+probes <- data.frame(
+  question = c("How do airport tips compare to non-airport tips?",
+			   "What RMSE and MAE does the final model reach?",
+			   "Do longer trips tip a higher or lower percentage?",
+			   "Can I compare YJ's RMSE with Part 1's?"),
+  expect = c("Airport", "RMSE", "miles", "comparable|compare"))
+probes$hit_at_4 <- vapply(seq_len(nrow(probes)), function(i) {
+  hits <- ragnar_retrieve(store, probes$question[i], top_k = 4)
+  any(grepl(probes$expect[i], hits$text, ignore.case = TRUE))
+}, logical(1))
+knitr::kable(probes, caption = paste0("Retrieval hit rate: ", mean(probes$hit_at_4) * 100, "%"))
+DBI::dbDisconnect(S7::prop(store, "con"), shutdown = TRUE)
+```
+
+```{r step10-status}
+store_built <- file.exists(file.path(params$part2_dir, params$kb_store))
+set_status("10. Knowledge base", "Part 2", if (store_built) "Done" else "Partial",
+		   if (store_built) paste("new store:", params$kb_store, "- point app.R at it and update its system prompt numbers") else
+			 "sources refreshed; store not rebuilt (set build_kb: true with GEMINI_API_KEY)")
+```
+
+**Still to do by hand:** `app.R`'s system prompt quotes the old numbers (R² 0.465, RMSE
+1.974, MAE 1.172). Replace them with the Step 9 Part 1 row, and point `store_path` at the new
+store.
+
+# Step 11: Presentation and report
+
+```{r step11-artifacts}
+artifacts <- data.frame(
+  artifact = c("Part 1 report (taxi-tips.rmd / .html)",
+			   "Part 2 deck (DS6306_NYC_Taxi_Final_Presentation.pptx)",
+			   "YJ deck (DS6306_Final_Project_Final.pptx)",
+			   "Video (8 min)"),
+  path = c(file.path(params$part1_dir, "taxi-tips.html"),
+		   file.path(params$part2_dir, "DS6306_NYC_Taxi_Final_Presentation.pptx"),
+		   file.path(params$yj_dir, "DS6306_Final_Project_Final.pptx"),
+		   NA),
+  status = c("Done", "Open: January 2024, older numbers", "Done, with Step 9 caveats", "Not in repo"))
+artifacts$present <- !is.na(artifacts$path) & file.exists(artifacts$path)
+knitr::kable(artifacts)
+set_status("11. Presentation and report", "Part 1", if (artifacts$present[1]) "Done" else "Partial")
+set_status("11. Presentation and report", "Part 2", "Open", "deck is January-only; video not in repo")
+set_status("11. Presentation and report", "YJ", if (artifacts$present[3]) "Done" else "Partial")
+```
+
+# Step 12: Repository hygiene
+
+Read-only checks. This file never deletes, commits or pushes.
+
+```{r step12-hygiene}
+same_file <- function(a, b) all(file.exists(c(a, b))) &&
+  unname(tools::md5sum(a)) == unname(tools::md5sum(b))
+dupes <- data.frame(
+  root_copy = c("Insights_and_Diagnostics.md", "project.Rproj"),
+  part2_copy = file.path(params$part2_dir, c("Insights_and_Diagnostics.md", "project.Rproj")))
+dupes$root_exists <- file.exists(dupes$root_copy)
+dupes$identical   <- mapply(same_file, dupes$root_copy, dupes$part2_copy)
+knitr::kable(dupes, caption = "Duplicates: keep one copy")
+
+git_ok <- dir.exists(".git") && nzchar(Sys.which("git"))
+untracked <- if (git_ok) system2("git", c("status", "--porcelain"), stdout = TRUE) else character()
+if (git_ok) knitr::kable(data.frame(change = if (length(untracked)) untracked else "(clean)"),
+						 caption = "git status") else cat("Not a git checkout; git status skipped.\n")
+set_status("12. Repository hygiene", "All",
+		   if (!any(dupes$root_exists) && length(untracked) == 0) "Done" else "Open",
+		   paste0(sum(dupes$root_exists), " duplicate(s) at root; ",
+				  length(untracked), " uncommitted change(s)"))
+```
+
+`old/` is left as is by decision.
+
+# Run summary
+
+```{r run-summary}
+knitr::kable(status_log, caption = "Status found by this run")
+```
+
+## Open items, in order
+
+```{r open-items}
+open_items <- data.frame(
+  item = c("12-month YJ input and Part 1 sample available (Steps 1, 3)",
+		   "YJ independent holdout before quoting its RMSE as final (Step 8)",
+		   "Part 2 knowledge base rebuilt from current sources (Step 10)",
+		   "January deck replaced with an updated presentation (Step 11)",
+		   "One canonical YJ script (.R or .Rmd) (Step 8)",
+		   "combined/ and .claude/ committed and pushed (Step 12)"),
+  resolved = c(file.exists(sample_path) && yj_cache_ok,
+			   yj_holdout_done,
+			   store_built,
+			   FALSE,
+			   FALSE,
+			   git_ok && !any(grepl("combined/|\\.claude/", untracked))))
+knitr::kable(open_items)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
