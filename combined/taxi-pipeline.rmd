@@ -205,6 +205,11 @@ inventory$ok <- inventory$size_mb > 1
 knitr::kable(inventory, caption = "Downloaded monthly files")
 if (!all(inventory$ok)) stop("Some downloads are too small to be data: ",
                              paste(inventory$month[!inventory$ok], collapse = ", "))
+# every file must carry every column the two workstreams use (a quick read of the file header)
+missing_cols <- lapply(month_paths, function(p) setdiff(RAW_COLS, names(open_dataset(p))))
+if (any(lengths(missing_cols) > 0))
+  stop("Columns missing: ", paste(basename(month_paths)[lengths(missing_cols) > 0], ":",
+       vapply(missing_cols[lengths(missing_cols) > 0], paste, "", collapse = ", "), collapse = "; "))
 zones <- read.csv(zone_path)
 set_status("1. Acquire raw data", "All", "Done", "12 months downloaded this run")
 ```
@@ -232,15 +237,21 @@ vendors other than 1 and 2 are dropped at the pre-tip step (its fare formula cov
 those two), and the speed rule has no daylight saving exception.
 
 ```{r step2-filters}
-# Part 1: same filters as taxi-tips.rmd
-part1_clean <- function(x) {
-  x %>%
+# Both workstreams filter inside arrow, before any trips are loaded into R, and load only the
+# columns they need. One month of raw trips is never held in memory as a whole.
+
+# Part 1: the same query as taxi-tips.rmd
+part1_month <- function(path) {
+  open_dataset(path) %>%
+    select(tpep_pickup_datetime, tpep_dropoff_datetime, passenger_count, trip_distance,
+           fare_amount, tip_amount, total_amount, payment_type, PULocationID, DOLocationID) %>%
     filter(payment_type == 1,                     # card only: cash tips are not recorded
            trip_distance > 0, trip_distance < 50,
            fare_amount > 0, total_amount > 0,
            tip_amount >= 0, tip_amount < 50,
            passenger_count > 0, passenger_count <= 6,
            !is.na(PULocationID), !is.na(DOLocationID)) %>%
+    collect() %>%
     # TLC times are NYC clock times with no zone; read them as UTC so the computer's own
     # time zone cannot shift the hour
     mutate(pickup  = with_tz(tpep_pickup_datetime, "UTC"),
@@ -249,44 +260,54 @@ part1_clean <- function(x) {
     filter(duration_min > 1, duration_min < 120)
 }
 
-# YJ: bill before tip, rebuilt from fare components (vendor-specific), never from total - tip
-yj_pre_tip <- function(x) {
-  common <- with(x, fare_amount + extra + mta_tax + tolls_amount + improvement_surcharge)
-  ifelse(x$VendorID == 1, common,
-         ifelse(x$VendorID == 2, common + x$congestion_surcharge + x$Airport_fee, NA_real_))
-}
-
-# YJ: each rule is applied in order and its removals are counted
-yj_clean <- function(x, m) {
-  audit <- data.frame(month = m, step = 0L, rule = "Raw records", removed = 0L, remaining = nrow(x))
-  keep_if <- function(x, ok, step, rule) {
-    ok <- ok %in% TRUE
-    audit <<- rbind(audit, data.frame(month = m, step = step, rule = rule,
-                                      removed = sum(!ok), remaining = sum(ok)))
-    x[ok, , drop = FALSE]
+# YJ: rules 1-10 run inside arrow, one after another; after each, arrow counts the trips left
+# (a quick scan, nothing loaded). Only trips passing rule 10 are loaded, then rules 11-12
+# run in R.
+yj_month <- function(path, m) {
+  q <- open_dataset(path) %>% select(all_of(RAW_COLS))
+  counts <- integer(0)
+  step <- function(q, rule) {
+    counts[rule] <<- q %>% count() %>% collect() %>% pull(n)
+    q
   }
-  required <- c("VendorID", "tpep_pickup_datetime", "tpep_dropoff_datetime", "passenger_count",
-                "trip_distance", "PULocationID", "DOLocationID", "fare_amount", "tip_amount",
-                "total_amount", "tolls_amount")
-  x$pickup  <- with_tz(x$tpep_pickup_datetime, "UTC")
-  x$dropoff <- with_tz(x$tpep_dropoff_datetime, "UTC")
-  x <- keep_if(x, year(x$pickup) == 2024 & month(x$pickup) == m, 1L, "Pickup year and month match file")
-  x <- keep_if(x, x$payment_type == 1, 2L, "Credit card only")
-  x <- keep_if(x, x$RatecodeID == 1, 3L, "Standard metered rate only")
-  x <- keep_if(x, complete.cases(x[, required]), 4L, "Required fields complete")
-  x <- keep_if(x, with(x, is.finite(tip_amount) & tip_amount >= 0 & fare_amount > 0 & total_amount > 0),
-               5L, "Tip >= 0, fare and total > 0")
-  x <- keep_if(x, is.finite(x$trip_distance) & x$trip_distance > 0, 6L, "Positive distance")
-  x$duration_min <- as.numeric(difftime(x$dropoff, x$pickup, units = "mins"))
-  x <- keep_if(x, is.finite(x$duration_min) & x$duration_min > 0, 7L, "Positive duration")
-  x <- keep_if(x, x$passenger_count %in% 1:6, 8L, "1 to 6 passengers")
-  x <- keep_if(x, x$PULocationID %in% 1:263 & x$DOLocationID %in% 1:263, 9L, "Known zone IDs 1-263")
-  x$pre_tip_amount <- yj_pre_tip(x)
-  x <- keep_if(x, is.finite(x$pre_tip_amount) & x$pre_tip_amount > 0, 10L,
-               "Pre-tip fare rebuilt and positive (vendors 1 and 2)")
-  x <- keep_if(x, 60 * x$trip_distance / x$duration_min <= 100, 11L, "Speed <= 100 mph")
-  x <- keep_if(x, !duplicated(vctrs::vec_group_id(x[, RAW_COLS])), 12L,   # fast row-wise duplicate check
-               "Exact duplicate records removed")
+  q <- step(q, "Raw records")
+  q <- q %>% filter(year(tpep_pickup_datetime) == 2024, month(tpep_pickup_datetime) == m) %>%
+    step("Pickup year and month match file")
+  q <- q %>% filter(payment_type == 1) %>% step("Credit card only")
+  q <- q %>% filter(RatecodeID == 1) %>% step("Standard metered rate only")
+  q <- q %>% filter(!is.na(VendorID), !is.na(tpep_pickup_datetime), !is.na(tpep_dropoff_datetime),
+                    !is.na(passenger_count), !is.na(trip_distance), !is.na(PULocationID),
+                    !is.na(DOLocationID), !is.na(fare_amount), !is.na(tip_amount),
+                    !is.na(total_amount), !is.na(tolls_amount)) %>%
+    step("Required fields complete")
+  q <- q %>% filter(tip_amount >= 0, fare_amount > 0, total_amount > 0) %>%
+    step("Tip >= 0, fare and total > 0")
+  q <- q %>% filter(trip_distance > 0) %>% step("Positive distance")
+  q <- q %>% filter(tpep_dropoff_datetime > tpep_pickup_datetime) %>% step("Positive duration")
+  q <- q %>% filter(passenger_count >= 1, passenger_count <= 6) %>% step("1 to 6 passengers")
+  q <- q %>% filter(PULocationID >= 1, PULocationID <= 263, DOLocationID >= 1, DOLocationID <= 263) %>%
+    step("Known zone IDs 1-263")
+  # bill before tip, rebuilt from fare components (vendor-specific), never from total - tip
+  q <- q %>%
+    filter(VendorID == 1 | VendorID == 2) %>%
+    mutate(pre_tip_amount = fare_amount + extra + mta_tax + tolls_amount + improvement_surcharge +
+             if_else(VendorID == 2, congestion_surcharge + Airport_fee, 0)) %>%
+    filter(!is.na(pre_tip_amount), pre_tip_amount > 0) %>%
+    step("Pre-tip fare rebuilt and positive (vendors 1 and 2)")
+
+  x <- as.data.frame(collect(q))
+  x$pickup <- with_tz(x$tpep_pickup_datetime, "UTC")
+  x$duration_min <- as.numeric(difftime(with_tz(x$tpep_dropoff_datetime, "UTC"), x$pickup, units = "mins"))
+  x <- x[60 * x$trip_distance / x$duration_min <= 100, , drop = FALSE]
+  counts["Speed <= 100 mph"] <- nrow(x)
+  x <- x[!duplicated(vctrs::vec_group_id(x[, RAW_COLS])), , drop = FALSE]   # fast duplicate check
+  counts["Exact duplicate records removed"] <- nrow(x)
+
+  # keep only what YJ's analysis uses
+  x <- x[, c("VendorID", "pickup", "fare_amount", "tip_amount", "total_amount", "pre_tip_amount")]
+  audit <- data.frame(month = m, step = seq_along(counts) - 1L, rule = names(counts),
+                      remaining = unname(counts))
+  audit$removed <- c(0L, -diff(audit$remaining))
   list(data = x, audit = audit)
 }
 set_status("2. Clean and filter", "Part 1", "Done")
@@ -302,8 +323,8 @@ set_status("2. Clean and filter", "YJ", if (run_yj) "Done" else "Partial",
 | Method | Equal per month, seed 42 | Equal per month, weighted back to monthly volume, seed 6306 |
 | Split | 80/20 at model time | 60/20/20 train / validation / sealed test |
 
-Each month is read once and cleaned for both workstreams, so only one month of trips is in
-memory at a time. Each workstream draws from its own random-number stream, so turning YJ off
+Each month is filtered inside arrow and only the trips that pass are loaded, one month at a
+time. Each workstream draws from its own random-number stream, so turning YJ off
 does not change Part 1's sample.
 
 ```{r step3-sample}
@@ -322,18 +343,14 @@ p1_parts <- yj_parts <- yj_audit <- yj_sampling <- vector("list", length(MONTHS)
 for (i in seq_along(MONTHS)) {
   m <- MONTHS[i]
   log_line("sample", month_file(m))
-  raw <- as.data.frame(read_parquet(month_paths[i], col_select = all_of(RAW_COLS)))
-
   p1_parts[[i]] <- with_rng("p1",
-    part1_clean(raw) %>%
+    part1_month(month_paths[i]) %>%
       slice_sample(n = ceiling(SAMPLE_N / length(MONTHS))) %>%
-      mutate(hour = hour(pickup), tip_rate = tip_amount / fare_amount) %>%
-      select(-any_of(setdiff(RAW_COLS, c("tpep_pickup_datetime", "tpep_dropoff_datetime",
-        "passenger_count", "trip_distance", "fare_amount", "tip_amount", "total_amount",
-        "payment_type", "PULocationID", "DOLocationID")))))
+      mutate(hour = hour(pickup), tip_rate = tip_amount / fare_amount))
+  gc()
 
   if (run_yj) {
-    cl <- yj_clean(raw, m)
+    cl <- yj_month(month_paths[i], m)
     yj_audit[[i]] <- cl$audit
     N <- nrow(cl$data); n <- min(N, YJ_PER_MONTH)
     if (n < 100) stop("YJ: fewer than 100 eligible trips in month ", m)
@@ -346,10 +363,11 @@ for (i in seq_along(MONTHS)) {
     s$pickup_month <- m
     s$sampling_weight <- N / n          # weights the sample back to the month's volume
     yj_parts[[i]] <- s[s$split != "Test", ]   # the test partition stays sealed: never kept
-    yj_sampling[[i]] <- data.frame(month = m, raw = nrow(raw), eligible = N, sample = n,
+    yj_sampling[[i]] <- data.frame(month = m, raw = cl$audit$remaining[1], eligible = N, sample = n,
                                    weight = N / n)
   }
-  rm(raw); gc()
+  if (run_yj) rm(cl)
+  gc()
 }
 
 part1_sample <- bind_rows(p1_parts) %>%
