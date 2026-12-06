@@ -1,6 +1,6 @@
 ---
 title: "End-to-End Pipeline: NYC Yellow Taxi Tips (2024)"
-subtitle: "DS 6306 Final Project: raw data to chat-app knowledge base, in one file"
+subtitle: "DS 6306 Final Project: raw data to the chat-app knowledge-base file"
 date: "`r format(Sys.Date(), '%B %d, %Y')`"
 output:
   html_document:
@@ -14,8 +14,6 @@ params:
   output_dir: "pipeline_output"   # small results kept after the run
   cleanup: true            # delete the work folder (downloads included) when the knit ends, even on error
   run_yj: true             # false skips the YJ workstream
-  build_kb: false          # true: build a chat-app store in output_dir (calls the Gemini embedding API)
-  kb_store: "nyc_taxi_insights_v2.ragnar.duckdb"
   data_url: "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main"
   zone_url: "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
   engine: "duckdb"         # duckdb (default: SQL over the files, memory-capped) | arrow
@@ -37,8 +35,11 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
 - **Fresh data every run.** It downloads the 12 monthly 2024 files into its own scratch folder
   (`work_dir`) and deletes that folder when the knit ends, also when it stops on an error.
   It needs about 1 GB free there while it runs.
-- **What is kept:** the knitted HTML, plus small results in `output_dir`: the knowledge-base
-  file and, if you build it, the chat-app store.
+- **What is kept:** the knitted HTML, plus small results in `output_dir`: the run log and
+  the knowledge-base file `taxi_insights_kb.md`.
+- **The chat app is separate.** This file stops at `taxi_insights_kb.md`. `build_store.R`
+  turns that file into the retrieval store, and `chat_app.R` serves the chat from the store.
+  This file never calls the Gemini API.
 - **Part 1 is the reference path.** It stops with a clear error if something it needs is missing.
 - **YJ is written out here, not run from its scripts.** Its cleaning rules, monthly sample,
   model, cross-validation and diagnostics follow YJ's method, in condensed form (see Step 2
@@ -74,16 +75,15 @@ fmt_n <- function(x) format(x, big.mark = ",")
 
 | | |
 |---|---|
-| Needs | Engine: `duckdb` and `DBI` (default), or `arrow`. Part 1 and YJ: `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car`. Chat-app store (optional): `ragnar`, `DBI`, `duckdb`, `S7`, `stringr`, `tibble` |
-| Secrets | `GEMINI_API_KEY` in `~/.Renviron`, only for the optional store build. This file checks that it is set and never prints it |
+| Needs | Engine: `duckdb` and `DBI` (default), or `arrow`. Part 1 and YJ: `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car` |
+| Secrets | None. Only `build_store.R` and `chat_app.R` need `GEMINI_API_KEY` |
 
 ```{r step0-env}
 ENGINE <- match.arg(params$engine, c("duckdb", "arrow"))
 pkgs <- list(
   "Part 1 and YJ" = c(if (ENGINE == "duckdb") c("DBI", "duckdb") else "arrow",
                       "dplyr", "lubridate", "ggplot2", "knitr", "rmarkdown",
-                      "lmtest", "sandwich", "car", "vctrs"),
-  "Part 2 store"  = c("ragnar", "DBI", "duckdb", "S7", "stringr", "tibble")
+                      "lmtest", "sandwich", "car", "vctrs")
 )
 pkg_tbl <- do.call(rbind, lapply(names(pkgs), function(ws)
   data.frame(workstream = ws, package = pkgs[[ws]],
@@ -92,27 +92,16 @@ pkg_tbl <- do.call(rbind, lapply(names(pkgs), function(ws)
 knitr::kable(pkg_tbl)
 
 ok_core  <- all(pkg_tbl$installed[pkg_tbl$workstream == "Part 1 and YJ"])
-ok_part2 <- all(pkg_tbl$installed[pkg_tbl$workstream == "Part 2 store"])
 if (!ok_core) stop("Packages missing: ",
                    paste(pkg_tbl$package[pkg_tbl$workstream == "Part 1 and YJ" & !pkg_tbl$installed],
                          collapse = ", "))
 
-# GOOGLE_API_KEY is accepted as a fallback
-if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
-  Sys.setenv(GEMINI_API_KEY = Sys.getenv("GOOGLE_API_KEY"))
-has_key <- nzchar(Sys.getenv("GEMINI_API_KEY"))
 run_yj  <- isTRUE(params$run_yj)
 
 set_status("0. Environment", "Part 1", "Done")
 set_status("0. Environment", "YJ", if (run_yj) "Done" else "Partial",
            if (!run_yj) "YJ skipped (run_yj: false)" else "")
-set_status("0. Environment", "Part 2",
-           if (ok_part2 && has_key) "Done" else "Partial",
-           paste0(if (!ok_part2) "store packages missing; " else "",
-                  if (!has_key) "GEMINI_API_KEY not set" else ""))
 ```
-
-**GEMINI_API_KEY set:** `r has_key`.
 
 ```{r libraries}
 suppressPackageStartupMessages({
@@ -1156,7 +1145,8 @@ kb <- c(kb,
   "- Model steps were compared on the test split, so the test score is slightly optimistic.",
   paste0("- Diagnostics: ", paste0(tests$test, " ", tolower(tests$verdict), collapse = "; "),
          ". Coefficient p-values use robust (HC3) standard errors."),
-  paste0("- Cook's distance: removing ", fmt_n(sum(flagged)), " influential training trips moves test RMSE from ",
+  paste0("- Diagnostics use a refit on ", fmt_n(n_train), " training trips (to fit in memory). Cook's distance: removing ",
+         fmt_n(sum(flagged)), " influential trips moves test RMSE from ",
          round(cooks_tbl$test_rmse_all, 3), " to ", round(cooks_tbl$test_rmse_without_flagged, 3), "."),
   "")
 if (run_yj) kb <- c(kb,
@@ -1177,57 +1167,19 @@ writeLines(kb, kb_file)
 log_line("kb", "wrote ", kb_file, " (", length(kb), " lines)")
 ```
 
-**Optional: build the store** (`build_kb: true`; calls the Gemini embedding API). Chunks the
-file by heading and writes a new store (`r params$kb_store`) to the output folder, then runs a
-small retrieval check: does each test question's top four chunks contain the expected fact?
-
-```{r step10-build, eval = params$build_kb && ok_part2 && has_key}
-suppressPackageStartupMessages({ library(ragnar); library(stringr); library(tibble) })
-store_path <- file.path(output_dir, params$kb_store)
-if (file.exists(store_path)) stop("Store already exists: ", store_path,
-                                  ". Delete it or choose a new kb_store name.")
-
-ch <- markdown_chunk(read_as_markdown(kb_file), target_size = NULL, target_overlap = 0,
-                     segment_by_heading_levels = c(1, 2, 3), context = TRUE, text = TRUE)
-chunks <- as_tibble(ch) |>
-  mutate(context = coalesce(as.character(context), ""),
-         clean   = str_squish(coalesce(as.character(text), ""))) |>
-  filter(nzchar(clean)) |>
-  mutate(text = paste0("[Scope: 2024 NYC Yellow Taxi | Payment: Credit Card]\n", clean)) |>
-  select(context, text)
-log_line("kb", nrow(chunks), " chunks")
-
-store <- ragnar_store_create(
-  location = store_path,
-  embed = ragnar::embed_google_gemini(model = "gemini-embedding-001", task_type = "RETRIEVAL_DOCUMENT"),
-  name = "nyc_taxi_knowledge", title = "2024 NYC Yellow Taxi Tipping Insights", version = 1)
-ragnar_store_insert(store, chunks)
-ragnar_store_build_index(store)
-
-probes <- data.frame(
-  question = c("How do airport tips compare to non-airport tips?",
-               "What RMSE and MAE does the Part 1 model reach?",
-               "Do longer trips tip a higher or lower percentage?",
-               "Can I compare YJ's RMSE with Part 1's?"),
-  expect = c("Airport", "RMSE", "miles", "compare"))
-probes$hit_at_4 <- vapply(seq_len(nrow(probes)), function(i) {
-  hits <- ragnar_retrieve(store, probes$question[i], top_k = 4)
-  any(grepl(probes$expect[i], hits$text, ignore.case = TRUE))
-}, logical(1))
-knitr::kable(probes, caption = paste0("Retrieval hit rate: ", round(100 * mean(probes$hit_at_4)), "%"))
-DBI::dbDisconnect(S7::prop(store, "con"), shutdown = TRUE)
-```
-
 ```{r step10-status}
-store_built <- file.exists(file.path(output_dir, params$kb_store))
-set_status("10. Knowledge base", "Part 2", if (store_built) "Done" else "Partial",
-           if (store_built) paste("store built:", params$kb_store) else
-             "knowledge-base file written; store not built (set build_kb: true with GEMINI_API_KEY)")
+kb_written <- file.exists(kb_file)
+set_status("10. Knowledge base", "Part 2", if (kb_written) "Done" else "Partial",
+           "knowledge-base file written; build_store.R makes the store")
 ```
 
-To use the new store, copy it next to the chat app, point the app's `store_path` at it, and
-replace the old numbers in the app's system prompt (RMSE 1.974, MAE 1.172) with the Step 9
-Part 1 row.
+**Hand-off to the chat app.** This file stops at `taxi_insights_kb.md`. Two separate scripts
+take it from there, each run from a terminal in the folder that holds `pipeline_output`:
+
+```
+Rscript build_store.R                       # knowledge-base file -> store, plus a retrieval check
+Rscript -e 'shiny::runApp("chat_app.R")'    # serves the chat from the store
+```
 
 # Step 11: Presentation and report
 
@@ -1262,10 +1214,10 @@ knitr::kable(status_log, caption = "Status found by this run")
 open_items <- data.frame(
   item = c("12 months downloaded; Part 1 and YJ samples built this run (Steps 1, 3)",
            "YJ independent holdout before quoting its RMSE as final (Step 8)",
-           "Chat-app knowledge base rebuilt from current results (Step 10)",
+           "Knowledge-base file written for the chat app (Step 10)",
            "January deck replaced with an updated presentation (Step 11)",
            "Repository cleanup and commit (Step 12)"),
-  resolved = c(run_yj && exists("yj_train_all"), FALSE, store_built, FALSE, FALSE))
+  resolved = c(run_yj && exists("yj_train_all"), FALSE, kb_written, FALSE, FALSE))
 knitr::kable(open_items)
 ```
 
