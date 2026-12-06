@@ -27,14 +27,13 @@ final/                          Current work: one pipeline, one chat app
   build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
   chat_app.r                    Shiny chat app over the store (calls Gemini)
   pipeline_output/              Last run: log, knowledge base, retrieval store
-  combined_insights.md          Older merged findings (see Known Issues)
   end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
   YJ/                           YJ's EDA and regression scripts and deck
-Insights_and_Diagnostics.md     Older write-up. Superseded by the pipeline's knowledge-base file.
+Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
 DS_6306_Final_TAXI_Project.md   Assignment brief
 ```
 
@@ -105,10 +104,10 @@ Rscript -e 'shiny::runApp("chat_app.r")'
 
 ## Known Issues
 
-- **Older docs point to old paths.** `final/end_to_end_pipeline.md` and `final/combined_insights.md` refer to `combined/` and `Part 1 EDA and Modeling/`. Their status claims predate the current run.
+- **Older docs point to old paths.** `final/end_to_end_pipeline.md` refers to `combined/` and `Part 1 EDA and Modeling/`. Its status claims predate the current run.
 - **Script comments use old names.** `build_store.r` and `chat_app.r` mention `pipeline.Rmd`, `build_store.R`, and `chat_app.R`. The actual files are `taxi-pipeline.rmd`, `build_store.r`, and `chat_app.r`.
 - **Unused store file.** `final/pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
-- **Stale root files.** `Insights_and_Diagnostics.md` and `project.Rproj` are duplicates of copies under `old ideas/`. `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
+- **Stale root files.** `project.Rproj` is a duplicate of a copy under `old ideas/`. `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
 - **Presentation is outdated.** The deck in `old ideas/` covers January 2024 with older numbers.
 - **Untracked local config.** `.claude/` is not committed.
 
