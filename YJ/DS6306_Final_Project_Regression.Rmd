@@ -1,0 +1,381 @@
+---
+title: "Predicting NYC Yellow Taxi Tips"
+subtitle: "Final Simple Linear Regression | 2024"
+author: "DS 6306 Project Team"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    theme: cosmo
+    self_contained: true
+    fig_width: 9
+    fig_height: 4.5
+---
+
+```{r report-options, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=TRUE,
+                      error=FALSE, cache=FALSE, fig.align='center',
+                      out.width='100%')
+```
+
+# Prediction objective
+
+Predict the recorded card tip in US dollars at trip completion, before the tip is entered, for eligible trips with reconstructed pre-tip fares of $20 or less. The project thresholds are RMSE ≤ $2 and MAE ≤ $1.50. The companion EDA report prepares the required sample cache from the monthly Parquet files.
+
+# Configuration
+
+Specify the fixed prediction scope, formula, evaluation thresholds and shared EDA cache path. Run the EDA document first.
+
+```{r reg-01}
+# DS 6306 Final Project | Predicting NYC Yellow Taxi Tips (2024)
+# Final submission: fixed population and simple ordinary least squares regression.
+# Run after DS6306_Final_Project_EDA.R (or the compatible EDA submission script).
+# The exploratory search is documented separately; it is not repeated here.
+# All monetary amounts are in US dollars. No target trimming or prediction clipping.
+
+
+EDA_DIR <- 'output_DS6306_EDA/rds'
+OUTPUT_DIR <- 'output_DS6306_Regression_Course'
+SEED <- 6306L
+K <- 5L
+REPEATS <- 2L
+RMSE_TARGET <- 2
+MAE_TARGET <- 1.5
+FARE_LIMIT <- 20
+MODEL_FORMULA <- tip_amount ~ pre_tip_amount
+options(stringsAsFactors=FALSE, scipen=0, digits=7)
+dir.create(OUTPUT_DIR, recursive=TRUE, showWarnings=FALSE)
+if (!requireNamespace('openxlsx', quietly=TRUE)) {
+  install.packages('openxlsx', repos='https://cloud.r-project.org')
+}
+```
+
+# Analytical population
+
+Load the EDA training and validation partitions, verify the fare reconstruction and apply the same pre-tip fare restriction to both partitions. Zero and extreme tips remain eligible.
+
+```{r reg-02}
+# The companion EDA script reads the 12 Parquet files, validates the timestamps,
+# cleans records, constructs fare, and samples 25,000 records per month.
+# Only Train and the existing Validation are read. The old Test is not read.
+paths <- file.path(EDA_DIR,c('train.rds','valid.rds','eda_audit.rds'))
+if (any(!file.exists(paths))) stop('Missing EDA cache: ',paste(paths[!file.exists(paths)],collapse=', '))
+train_all <- readRDS(paths[1]); valid_all <- readRDS(paths[2]); audit <- readRDS(paths[3])
+check_data <- function(x) {
+  stopifnot(is.data.frame(x), all(c('tip_amount','pre_tip_amount','pickup_month',
+    'sampling_weight','tpep_pickup_datetime','tpep_dropoff_datetime','VendorID',
+    'trip_distance','fare_amount','PULocationID','DOLocationID') %in% names(x)),
+    all(is.finite(x$tip_amount) & x$tip_amount>=0),
+    all(is.finite(x$pre_tip_amount) & x$pre_tip_amount>0),
+    all(is.finite(x$sampling_weight) & x$sampling_weight>0),
+    all(x$pickup_month %in% 1:12))
+}
+check_data(train_all); check_data(valid_all)
+stopifnot(nrow(train_all)==180000L,nrow(valid_all)==60000L,
+  all(train_all$.split=='Train'),all(valid_all$.split=='Validation'),
+  !anyDuplicated(c(train_all$.id,valid_all$.id)))
+# Reconstruct and verify the only predictor using fare components, not total-tip.
+fare_base <- function(x) {
+  common <- with(x, fare_amount+extra+mta_tax+tolls_amount+improvement_surcharge)
+  ifelse(x$VendorID==1,common,ifelse(x$VendorID==2,
+    common+x$congestion_surcharge+x$Airport_fee,NA_real_))
+}
+verify_fare <- function(x) {
+  f <- fare_base(x)
+  stopifnot(all(is.finite(f)), all(abs(f-x$pre_tip_amount)<1e-7))
+}
+verify_fare(train_all); verify_fare(valid_all)
+# Scope was selected during exploratory development, not specified before EDA.
+# Apply the same pre-tip rule to every partition. Keep all zero and high tips.
+focus <- function(x) x[x$pre_tip_amount<=FARE_LIMIT,,drop=FALSE]
+train <- focus(train_all); valid <- focus(valid_all)
+stopifnot(nrow(train)>2,nrow(valid)>0,all(1:12 %in% train$pickup_month))
+coverage <- function(x,z,name) data.frame(Partition=name,Eligible_N=nrow(x),
+  Focused_N=nrow(z),Sample_Share_Pct=100*nrow(z)/nrow(x),
+  Weighted_Share_Pct=100*sum(z$sampling_weight)/sum(x$sampling_weight))
+population <- rbind(coverage(train_all,train,'Train'),coverage(valid_all,valid,'Validation'))
+monthly <- do.call(rbind,lapply(1:12,function(m) {
+  a <- train_all[train_all$pickup_month==m,]; b <- valid_all[valid_all$pickup_month==m,]
+  rbind(cbind(Month=m,coverage(a,focus(a),'Train')),
+        cbind(Month=m,coverage(b,focus(b),'Validation')))
+}))
+```
+
+```{r reg-02-results, echo=FALSE}
+knitr::kable(population, digits=4, caption="Focused population coverage")
+```
+
+# Focused EDA and variable selection
+
+Document the historical comparison of fare-based predictors, descriptive statistics, correlations and IQR flags. The original exploratory selection evidence is preserved; this report does not repeat the search.
+
+```{r reg-03}
+# The exploratory search compared 11 scopes and original/derived predictors.
+# These historical values were verified from Univariate_Results.csv.
+# They describe initial inner-validation search, not the present evaluation.
+selection_evidence <- data.frame(Scope='FARE_LE20',
+  Formula=c('tip_amount ~ fare_excluding_tolls','tip_amount ~ pre_tip_amount'),
+  Inner_N=22015L,RMSE=c(1.75168597926766,1.7516887916883),
+  MAE=c(.728496910967745,.728511220113319),
+  Selected=c(FALSE,TRUE),Reason=c('Nearly identical performance','Simpler interpretation: total reconstructed pre-tip fare'))
+profile <- function(x,name) data.frame(Variable=name,N=length(x),Mean=mean(x),SD=sd(x),
+  Min=min(x),P25=unname(quantile(x,.25)),Median=median(x),P75=unname(quantile(x,.75)),
+  P95=unname(quantile(x,.95)),P99=unname(quantile(x,.99)),Max=max(x))
+statistics <- rbind(profile(train$tip_amount,'tip_amount'),profile(train$pre_tip_amount,'pre_tip_amount'))
+association <- data.frame(Pearson=cor(train$pre_tip_amount,train$tip_amount),
+  Spearman=cor(train$pre_tip_amount,train$tip_amount,method='spearman'),
+  Zero_Tip_Pct=100*mean(train$tip_amount==0),
+  Tip_Over50_N=sum(train$tip_amount>50))
+# IQR identifies unusual values; it does not establish recording errors.
+outlier_profile <- do.call(rbind,lapply(c('tip_amount','pre_tip_amount'),function(v) {
+  x <- train[[v]]; q <- quantile(x,c(.25,.75)); iq <- IQR(x)
+  lo <- q[1]-1.5*iq; hi <- q[2]+1.5*iq
+  data.frame(Variable=v,Lower=unname(lo),Upper=unname(hi),Flagged=sum(x<lo|x>hi))
+}))
+```
+
+```{r reg-03-results, echo=FALSE}
+knitr::kable(selection_evidence, digits=6, caption="Historical fare predictor comparison")
+```
+
+# Simple linear regression
+
+Estimate ordinary least squares with one predictor and an intercept. Calculate dollar-scale prediction errors for the fitted training model and validation partition, alongside a mean-only benchmark.
+
+```{r reg-04}
+# One predictor, two parameters (intercept and slope), ordinary least squares.
+model <- lm(tip_amount ~ pre_tip_amount, data=train, na.action=na.fail)
+print(summary(model)); print(confint(model))
+coefficients_table <- function(f) {
+  c <- summary(f)$coefficients; ci <- confint(f)
+  data.frame(Term=rownames(c),Estimate=c[,1],Std_Error=c[,2],t_Value=c[,3],
+    P_Value=c[,4],CI95_Lower=ci[,1],CI95_Upper=ci[,2],row.names=NULL)
+}
+# RMSE/MAE use original dollar outcomes, not transformed or capped outcomes.
+score <- function(y,p,w=rep(1,length(y))) {
+  stopifnot(length(y)==length(p),length(y)>0,all(is.finite(y)),all(is.finite(p)),all(is.finite(w)&w>0))
+  e <- y-p; mse <- weighted.mean(e^2,w); v <- weighted.mean((y-weighted.mean(y,w))^2,w)
+  data.frame(N=length(y),MSPE=mse,RMSE=sqrt(mse),MAE=weighted.mean(abs(e),w),
+    R2=if(v>0) 1-mse/v else NA_real_,Bias=weighted.mean(-e,w),
+    Negative_Predictions=sum(p<0),RMSE_PASS=sqrt(mse)<=RMSE_TARGET,
+    MAE_PASS=weighted.mean(abs(e),w)<=MAE_TARGET,
+    Both_PASS=sqrt(mse)<=RMSE_TARGET & weighted.mean(abs(e),w)<=MAE_TARGET)
+}
+evaluate <- function(f,x,name,method='OLS') {
+  p <- predict(f,newdata=x)
+  rbind(cbind(Model=method,Partition=name,Weighting='Unweighted',score(x$tip_amount,p)),
+        cbind(Model=method,Partition=name,Weighting='Monthly weighted',score(x$tip_amount,p,x$sampling_weight)))
+}
+benchmark <- lm(tip_amount ~ 1,data=train)
+performance <- rbind(evaluate(model,train,'Train'),evaluate(model,valid,'Existing Validation'),
+  evaluate(benchmark,valid,'Existing Validation','Mean-only benchmark'))
+```
+
+```{r reg-04-results, echo=FALSE}
+knitr::kable(performance[, c("Model", "Partition", "Weighting", "N", "RMSE", "MAE", "R2", "Both_PASS")], digits=6, caption="Training and validation performance")
+```
+
+# Regression assumptions
+
+Use the residual histogram and residual-versus-fitted plot emphasized in Unit 10, together with a normal Q-Q plot. These plots are diagnostic evidence, not formal proof that assumptions hold. With a single predictor, predictor multicollinearity does not arise. Monthly random sampling does not establish independence between repeated trips, drivers or riders.
+
+```{r reg-05}
+# Descriptive residual summaries; no formal assumption tests.
+residual_summary <- function(f) {
+  e <- residuals(f)
+  data.frame(N=nobs(f), R2=summary(f)$r.squared,
+             Adjusted_R2=summary(f)$adj.r.squared,
+             Residual_Mean=mean(e), Residual_SD=sd(e),
+             Residual_Min=min(e), Residual_Max=max(e))
+}
+train_diag <- residual_summary(model)
+```
+
+```{r reg-05-results, echo=FALSE}
+knitr::kable(train_diag, digits=6, caption="Training residual summary")
+```
+
+# Outlier analysis
+
+Use an IQR rule and boxplot to identify unusual tips. Review the largest absolute residuals from the training model. Retain all eligible transactions; an unusually large tip is not automatically a data error.
+
+```{r reg-06}
+# Rank the original observations by absolute residual size.
+e <- residuals(model)
+j <- head(order(abs(e), decreasing=TRUE), 20L)
+outlier_records <- data.frame(ID=train$.id[j], Fare=train$pre_tip_amount[j],
+  Actual=train$tip_amount[j], Predicted=fitted(model)[j], Residual=e[j],
+  SSE_Share_Pct=100*e[j]^2/sum(e^2))
+stopifnot(nobs(model)==nrow(train))
+```
+
+```{r reg-06-results, echo=FALSE}
+knitr::kable(outlier_profile, digits=3, caption="IQR screening of the focused training sample")
+knitr::kable(head(outlier_records, 10), digits=3, caption="Largest absolute training residuals")
+```
+
+```{r reg-06-boxplot, fig.height=4}
+boxplot(train$tip_amount, horizontal=TRUE, col="lightblue",
+        main="Recorded tips in the focused training sample", xlab="Tip (USD)")
+```
+
+Large residuals help explain why RMSE is greater than MAE: squared errors give greater weight to large misses. The official fit retains all eligible tips, including zero tips and unusual positive tips.
+
+# Repeated five-fold cross-validation
+
+Repeat monthly-stratified five-fold cross-validation twice on training records. These results are conditional on the fixed scope and formula; the search is not repeated within folds.
+
+```{r reg-07}
+# Fixed scope and formula; conditional on earlier exploratory selection.
+# Monthly stratification keeps all seasons represented. Pool OOF errors rather
+# than averaging fold RMSE. No validation or test records enter these fits.
+set.seed(SEED+500L)
+fold_list <- lapply(seq_len(REPEATS),function(r) {
+  f <- integer(nrow(train))
+  for(i in split(seq_len(nrow(train)),train$pickup_month)) f[i] <- sample(rep(seq_len(K),length.out=length(i)))
+  f
+})
+fold_results <- pooled <- list()
+for(r in seq_len(REPEATS)) {
+  fold <- fold_list[[r]]; pred <- mean_pred <- rep(NA_real_,nrow(train))
+  for(k in seq_len(K)) {
+    i <- which(fold!=k); j <- which(fold==k)
+    f <- lm(MODEL_FORMULA,data=train[i,],na.action=na.fail)
+    pred[j] <- predict(f,train[j,]); mean_pred[j] <- mean(train$tip_amount[i])
+    fold_results[[length(fold_results)+1L]] <- cbind(Repeat=r,Fold=k,score(train$tip_amount[j],pred[j]))
+  }
+  pooled[[r]] <- rbind(cbind(Repeat=r,Model='OLS',score(train$tip_amount,pred)),
+    cbind(Repeat=r,Model='Mean-only benchmark',score(train$tip_amount,mean_pred)))
+}
+cv_folds <- do.call(rbind,fold_results); cv_pooled <- do.call(rbind,pooled)
+cv_summary <- do.call(rbind,lapply(split(cv_pooled,cv_pooled$Model),function(x) {
+  rmse <- sqrt(mean(x$MSPE)); mae <- mean(x$MAE)
+  data.frame(Model=x$Model[1],RMSE=rmse,MAE=mae,Both_PASS=rmse<=RMSE_TARGET & mae<=MAE_TARGET)
+}))
+```
+
+```{r reg-07-results, echo=FALSE}
+knitr::kable(cv_summary, digits=6, caption="Repeated cross-validation summary")
+```
+
+# Final model refit
+
+Refit the fixed specification on the combined focused training and validation records. Validation scores reported earlier belong to the training-only fit, not this development refit.
+
+```{r reg-08}
+# Existing Validation was inspected in earlier project development, so its
+# score is not an independent test. Refit the fixed model on Train+Validation.
+development <- rbind(train,valid)
+final_model <- lm(tip_amount ~ pre_tip_amount,data=development,na.action=na.fail)
+performance <- rbind(performance,evaluate(final_model,development,'Development refit (in sample)'))
+final_diag <- residual_summary(final_model)
+saveRDS(final_model,file.path(OUTPUT_DIR,'final_model.rds'))
+saveRDS(list(formula=MODEL_FORMULA,fare_limit=FARE_LIMIT,estimator='OLS',model=final_model),
+  file.path(OUTPUT_DIR,'model_specification.rds'))
+```
+
+```{r reg-08-results, echo=FALSE}
+knitr::kable(coefficients_table(final_model), digits=6, caption="Final development-refit coefficients")
+```
+
+# Regression diagnostic plots
+
+Review the fare–tip scatterplot, residuals versus fitted values, normal Q–Q plot and residual histogram. These panels display a reproducible sample of up to 5,000 training records for readability; fitting and evaluation still use all eligible records. The full residual range is reported separately.
+
+```{r reg-09}
+# Use a reproducible display sample; no records are removed from fits.
+set.seed(SEED+91L); j <- sample.int(nrow(train),min(5000L,nrow(train)))
+png(file.path(OUTPUT_DIR,'Regression_Diagnostics.png'),width=1500,height=1100,res=150)
+par(mfrow=c(2,2),mar=c(4,4,3,1))
+plot(train$pre_tip_amount[j],train$tip_amount[j],pch=16,cex=.4,col=adjustcolor('steelblue',.35),
+  xlab='Pre-tip fare (USD)',ylab='Tip (USD)',main='Fare and recorded tip'); abline(model,col='firebrick',lwd=2)
+plot(fitted(model)[j],residuals(model)[j],pch=16,cex=.4,col=adjustcolor('steelblue',.35),
+  xlab='Fitted tip (USD)',ylab='Residual (USD)',main='Residuals vs fitted'); abline(h=0,col='firebrick')
+qqnorm(residuals(model)[j],pch=16,cex=.4,main='Normal Q-Q'); qqline(residuals(model)[j],col='firebrick')
+hist(residuals(model)[j], breaks=40, col='lightblue',
+  xlab='Residual (USD)', main='Histogram of residuals'); abline(v=0,col='firebrick')
+dev.off()
+```
+
+```{r reg-09-results, echo=FALSE}
+knitr::include_graphics(file.path(OUTPUT_DIR, "Regression_Diagnostics.png"))
+```
+
+## Interpretation of diagnostic plots
+
+The fitted relationship is positive, but the discrete tip amounts and pronounced right tail suggest departures from a perfectly linear, normally distributed error model. The residual-versus-fitted plot is used to look for systematic curvature and unequal spread; it does not establish constant variance. The Q-Q plot shows substantial upper-tail deviations. These limitations matter for conventional coefficient inference and individual prediction uncertainty. The observed validation errors remain the primary evidence for predictive performance in the defined scope. The classical coefficient intervals below should be read with these limitations in mind.
+
+# Results and reproducibility
+
+Export coefficients, residual summaries, outlier review, prediction performance and the final model. The course-focused output directory is separate from earlier results.
+
+```{r reg-10}
+notes <- data.frame(Note=c(
+ 'Broad EDA covers all eligible standard-rate card transactions; prediction applies only to reconstructed pre-tip fares <= $20.',
+ 'Population and formula were selected during exploratory analysis; do not interpret focused-scope RMSE as whole-city RMSE.',
+ 'The pre-tip formula is an empirically reconciled provider-specific construction, not an official terminal tip-base specification.',
+ 'The official model uses all eligible focused records, with zero and unusually large valid tips retained.',
+ 'Unweighted RMSE and MAE are primary; monthly sampling-weighted results are supplemental.',
+ 'Repeated CV is conditional on prior selection, not nested CV. Existing Validation is previously inspected.',
+ 'Residual plots, histogram and normal Q-Q plot are visual diagnostics; conventional coefficient inference is interpreted cautiously.',
+ 'Independence and causal effects are not established; there is only one predictor, so predictor multicollinearity is not applicable.',
+ 'IQR and large residuals are review flags; no eligible fitting or evaluation observations are removed.'))
+# Report actual results only; no hard-coded validation or CV outcomes.
+tables <- list('Data Cleansing'=list(Original_Summary=audit$summary_data,Cleansing=audit$cleansing,
+  Focused_Population=population,Monthly_Coverage=monthly),
+ 'Candidate & Derived Variables'=list(Selection_Evidence=selection_evidence,Focused_Statistics=statistics,
+  Associations=association,IQR_Flags=outlier_profile),
+ 'Selected Variable Combinations'=list(Specification=data.frame(Scope='FARE_LE20',Formula='tip_amount ~ pre_tip_amount',Estimator='OLS',Parameters=2),
+  Train_Coefficients=coefficients_table(model),
+  Final_Coefficients=coefficients_table(final_model)),
+ 'Validation'=list(Performance=performance,CV_Summary=cv_summary,CV_Pooled=cv_pooled,CV_Folds=cv_folds,
+  Train_Diagnostics=train_diag,Final_Diagnostics=final_diag,Outlier_Records=outlier_records,Notes=notes))
+wb <- openxlsx::createWorkbook()
+header <- openxlsx::createStyle(fgFill='#17365D',fontColour='#FFFFFF',textDecoration='bold',wrapText=TRUE)
+section <- openxlsx::createStyle(fgFill='#DCE6F1',fontColour='#17365D',textDecoration='bold')
+for(sheet in names(tables)) {
+  openxlsx::addWorksheet(wb,sheet,gridLines=FALSE); row <- 1L; maxcol <- 1L
+  for(nm in names(tables[[sheet]])) {
+    x <- as.data.frame(tables[[sheet]][[nm]]); if(!nrow(x)||!ncol(x)) next
+    openxlsx::writeData(wb,sheet,nm,startRow=row,colNames=FALSE)
+    openxlsx::addStyle(wb,sheet,section,rows=row,cols=1:max(1,ncol(x)),gridExpand=TRUE)
+    openxlsx::writeData(wb,sheet,x,startRow=row+1L,headerStyle=header)
+    for(k in seq_along(x)) if(is.numeric(x[[k]])) {
+      fmt <- if(grepl('P_Value|_P$',names(x)[k])) '0.000E+00' else if(grepl('^(N|Raw|Eligible|Sample|Train|Validation|Test|Removed|Remaining|.*_N|Month|Step|Fold|Repeat|Parameters)$',names(x)[k])) '#,##0' else '0.000000'
+      openxlsx::addStyle(wb,sheet,openxlsx::createStyle(numFmt=fmt),rows=seq.int(row+2L,row+1L+nrow(x)),cols=k,gridExpand=TRUE,stack=TRUE)
+    }
+    maxcol <- max(maxcol,ncol(x)); row <- row+nrow(x)+4L
+  }
+  openxlsx::setColWidths(wb,sheet,cols=seq_len(maxcol),widths=24)
+  openxlsx::setColWidths(wb,sheet,cols=1,widths=40)
+  openxlsx::freezePane(wb,sheet,firstRow=TRUE)
+}
+openxlsx::saveWorkbook(wb,file.path(OUTPUT_DIR,'DS6306_Final_Regression_Results.xlsx'),overwrite=TRUE)
+saveRDS(tables,file.path(OUTPUT_DIR,'report_tables.rds'))
+cat('\nPopulation coverage\n'); print(population,row.names=FALSE)
+cat('\nPerformance\n'); print(performance,row.names=FALSE)
+cat('\nRepeated CV\n'); print(cv_summary,row.names=FALSE)
+cat('\nLargest residuals (review only)\n'); print(head(outlier_records,10),row.names=FALSE)
+cat('\nFinal regression coefficients\n'); print(coefficients_table(final_model),row.names=FALSE)
+cat('Results saved to:',normalizePath(OUTPUT_DIR),'\n')
+```
+
+```{r reg-10-results, echo=FALSE}
+sessionInfo()
+```
+
+# Conclusion
+
+```{r conclusion-results, echo=FALSE, results='asis'}
+v <- subset(performance, Model=='OLS' & Partition=='Existing Validation' & Weighting=='Unweighted')
+stopifnot(nrow(v)==1L)
+cat(sprintf("The training-only linear model achieved validation RMSE of **$%.3f** and MAE of **$%.3f**. %s\n\n", v$RMSE, v$MAE,
+  if(v$Both_PASS) "Both project targets are met on this validation sample." else "At least one project target is not met on this validation sample."))
+cat(sprintf("The final refit is: predicted tip = %.4f + %.4f × pre-tip fare. The equation applies to eligible trips with positive pre-tip fares up to $20. Validation metrics refer to the training-only fit; the refit is intended for the application.\n",coef(final_model)[1],coef(final_model)[2]))
+```
+
+# Output files
+
+The report saves `DS6306_Final_Regression_Results.xlsx`, `Regression_Diagnostics.png`, `final_model.rds`, `model_specification.rds` and `report_tables.rds` in `output_DS6306_Regression_Course` by default. The exported model is the development refit used for the prediction application.
