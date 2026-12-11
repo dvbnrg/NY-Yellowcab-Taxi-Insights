@@ -1,17 +1,17 @@
-# chat_app.R: NYC Yellow Taxi tips app (Part 2, step 2 of 2)
+# chat_app.r: NYC Yellow Taxi tips app (Part 2, step 2 of 2)
 #
-# Self-contained. Home page: the RAG chat over the store written by build_store.R. Extra pages
+# Self-contained. Home page: the RAG chat over the store written by build_store.r. Extra pages
 # (merged from YJ's Shiny dashboard): tipping insights charts, a tip estimator, model results
 # and the knowledge base itself. Every figure on those pages is read from the knowledge-base
 # file written by taxi-pipeline.rmd, so the pages and the chat always show the same run.
 # The app only reads the store and the file; it never builds or changes them.
 #
 # Run from a terminal, inside final/:
-#   Rscript -e 'shiny::runApp("chat_app.R")'
+#   Rscript -e 'shiny::runApp("chat_app.r")'
 #
 # Settings (environment variables):
 #   TAXI_KB_FILE   knowledge-base file from taxi-pipeline.rmd (default pipeline_output/taxi_insights_kb.md)
-#   TAXI_KB_STORE  store from build_store.R (default pipeline_output/taxi_insights.ragnar.duckdb)
+#   TAXI_KB_STORE  store from build_store.r (default pipeline_output/taxi_insights.ragnar.duckdb)
 #   GEMINI_API_KEY Gemini key, read from ~/.Renviron. GOOGLE_API_KEY is accepted. Never printed.
 
 say <- function(...) cat(format(Sys.time(), "[%H:%M:%S] [chat_app] "), ..., "\n", sep = "", file = stderr())
@@ -31,7 +31,7 @@ if (!nzchar(Sys.getenv("GEMINI_API_KEY")))
 
 store_path <- Sys.getenv("TAXI_KB_STORE", "pipeline_output/taxi_insights.ragnar.duckdb")
 if (!file.exists(store_path))
-  stop("Store not found: ", store_path, ". Run build_store.R first, or set TAXI_KB_STORE.",
+  stop("Store not found: ", store_path, ". Run build_store.r first, or set TAXI_KB_STORE.",
        call. = FALSE)
 store <- ragnar_store_connect(store_path, read_only = TRUE)
 say("store: ", normalizePath(store_path))
@@ -49,10 +49,10 @@ if (!file.exists(kb_file))
 kb <- readLines(kb_file, warn = FALSE)
 say("knowledge base: ", normalizePath(kb_file))
 
-# build_store.R stamps the store with the md5 of the file it was built from
+# build_store.r stamps the store with the md5 of the file it was built from
 stamp <- paste0(store_path, ".kbhash")
 if (!file.exists(stamp) || !identical(readLines(stamp, warn = FALSE)[1], unname(tools::md5sum(kb_file))))
-  say("WARNING: the store was not built from this knowledge-base file. Re-run build_store.R ",
+  say("WARNING: the store was not built from this knowledge-base file. Re-run build_store.r ",
       "so the chat and the dashboard pages show the same numbers.")
 
 # Lines of one "## title" section (bullets and text, no blank lines)

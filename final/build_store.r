@@ -1,15 +1,15 @@
-# build_store.R: build the chat app's retrieval store (Part 2, step 1 of 2)
+# build_store.r: build the chat app's retrieval store (Part 2, step 1 of 2)
 #
-# Self-contained. Input: the knowledge-base file written by pipeline.Rmd
-# (pipeline_output/taxi_insights_kb.md). Output: a ragnar store (DuckDB file) that chat_app.R
+# Self-contained. Input: the knowledge-base file written by taxi-pipeline.rmd
+# (pipeline_output/taxi_insights_kb.md). Output: a ragnar store (DuckDB file) that chat_app.r
 # reads. It embeds the file's chunks with Gemini, then checks retrieval with a few test
 # questions and prints the hit rate.
 #
 # Run from a terminal:
-#   Rscript build_store.R
+#   Rscript build_store.r
 #
 # Settings (environment variables):
-#   TAXI_KB_FILE   knowledge-base file from pipeline.Rmd (default pipeline_output/taxi_insights_kb.md)
+#   TAXI_KB_FILE   knowledge-base file from taxi-pipeline.rmd (default pipeline_output/taxi_insights_kb.md)
 #   TAXI_KB_STORE  store to write                         (default pipeline_output/taxi_insights.ragnar.duckdb)
 #   GEMINI_API_KEY Gemini key, read from ~/.Renviron. GOOGLE_API_KEY is accepted. Never printed.
 #
@@ -33,7 +33,7 @@ if (!nzchar(Sys.getenv("GEMINI_API_KEY")))
 kb_file <- Sys.getenv("TAXI_KB_FILE", "pipeline_output/taxi_insights_kb.md")
 if (!file.exists(kb_file))
   stop("Knowledge-base file not found: ", kb_file,
-       ". Knit pipeline.Rmd first, or set TAXI_KB_FILE.", call. = FALSE)
+       ". Knit taxi-pipeline.rmd first, or set TAXI_KB_FILE.", call. = FALSE)
 kb_hash <- unname(tools::md5sum(kb_file))
 say("input: ", normalizePath(kb_file), " (", length(readLines(kb_file, warn = FALSE)), " lines)")
 
@@ -50,7 +50,7 @@ if (!reuse) {
   if (file.exists(store_path)) {
     # only replace a store this script made (it has the stamp file next to it)
     if (!file.exists(stamp_path))
-      stop("A file not made by build_store.R is already at ", store_path,
+      stop("A file not made by build_store.r is already at ", store_path,
            ". Move it or choose another TAXI_KB_STORE.", call. = FALSE)
     say("knowledge-base file changed: rebuilding ", store_path)
     unlink(store_files)
