@@ -1,23 +1,27 @@
-# chat_app.R: NYC Yellow Taxi tips chat app (Part 2, step 2 of 2)
+# chat_app.R: NYC Yellow Taxi tips app (Part 2, step 2 of 2)
 #
-# Self-contained. Input: the retrieval store written by build_store.R. It only reads the
-# store; it never builds or changes it.
+# Self-contained. Home page: the RAG chat over the store written by build_store.R. Extra pages
+# (merged from YJ's Shiny dashboard): tipping insights charts, a tip estimator, model results
+# and the knowledge base itself. Every figure on those pages is read from the knowledge-base
+# file written by taxi-pipeline.rmd, so the pages and the chat always show the same run.
+# The app only reads the store and the file; it never builds or changes them.
 #
-# Run from a terminal:
+# Run from a terminal, inside final/:
 #   Rscript -e 'shiny::runApp("chat_app.R")'
 #
 # Settings (environment variables):
+#   TAXI_KB_FILE   knowledge-base file from taxi-pipeline.rmd (default pipeline_output/taxi_insights_kb.md)
 #   TAXI_KB_STORE  store from build_store.R (default pipeline_output/taxi_insights.ragnar.duckdb)
 #   GEMINI_API_KEY Gemini key, read from ~/.Renviron. GOOGLE_API_KEY is accepted. Never printed.
 
 say <- function(...) cat(format(Sys.time(), "[%H:%M:%S] [chat_app] "), ..., "\n", sep = "", file = stderr())
 
-pkgs <- c("shiny", "bslib", "shinychat", "ellmer", "ragnar", "DBI", "duckdb", "S7")
+pkgs <- c("shiny", "bslib", "shinychat", "ellmer", "ragnar", "DBI", "duckdb", "S7", "ggplot2")
 missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_pkgs))
   stop("Install these packages first: ", paste(missing_pkgs, collapse = ", "), call. = FALSE)
 suppressPackageStartupMessages({
-  library(shiny); library(bslib); library(shinychat); library(ellmer); library(ragnar)
+  library(shiny); library(bslib); library(shinychat); library(ellmer); library(ragnar); library(ggplot2)
 })
 
 if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
@@ -36,6 +40,147 @@ onStop(function() {
   con <- tryCatch(S7::prop(store, "con"), error = function(e) NULL)
   if (!is.null(con)) try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
 })
+
+# ---- Knowledge base: the dashboard pages' only data source ----------------------------------
+kb_file <- Sys.getenv("TAXI_KB_FILE", "pipeline_output/taxi_insights_kb.md")
+if (!file.exists(kb_file))
+  stop("Knowledge-base file not found: ", kb_file,
+       ". Knit taxi-pipeline.rmd first, or set TAXI_KB_FILE.", call. = FALSE)
+kb <- readLines(kb_file, warn = FALSE)
+say("knowledge base: ", normalizePath(kb_file))
+
+# build_store.R stamps the store with the md5 of the file it was built from
+stamp <- paste0(store_path, ".kbhash")
+if (!file.exists(stamp) || !identical(readLines(stamp, warn = FALSE)[1], unname(tools::md5sum(kb_file))))
+  say("WARNING: the store was not built from this knowledge-base file. Re-run build_store.R ",
+      "so the chat and the dashboard pages show the same numbers.")
+
+# Lines of one "## title" section (bullets and text, no blank lines)
+kb_section <- function(title) {
+  start <- match(paste("##", title), kb)
+  if (is.na(start))
+    stop("Section '", title, "' is missing from ", kb_file,
+         ". Re-knit taxi-pipeline.rmd with the YJ part enabled.", call. = FALSE)
+  end <- c(which(startsWith(kb, "## ") & seq_along(kb) > start), length(kb) + 1)[1] - 1
+  out <- kb[(start + 1):end]
+  out[nzchar(out)]
+}
+
+# Parse bullets of one section into a data frame: one column per regex capture group.
+# Stops (rather than showing an empty chart) if the pipeline's wording changed.
+kb_table <- function(title, pattern, cols) {
+  lines <- kb_section(title)
+  m <- regmatches(lines, regexec(pattern, lines))
+  m <- do.call(rbind, m[lengths(m) > 0])
+  if (is.null(m)) stop("No rows matched in section '", title, "' of ", kb_file, call. = FALSE)
+  d <- as.data.frame(m[, -1, drop = FALSE], stringsAsFactors = FALSE)
+  setNames(d, cols)
+}
+kb_value <- function(title, pattern) {
+  lines <- kb_section(title)
+  hit <- regmatches(lines, regexec(pattern, lines))
+  hit <- hit[lengths(hit) > 0]
+  if (!length(hit)) stop("Value not found in section '", title, "' of ", kb_file, call. = FALSE)
+  hit[[1]][-1]
+}
+num <- function(x) {   # "$1,234.50" / "12.5%" / "1.141." (end of sentence) -> number
+  v <- suppressWarnings(as.numeric(gsub("[$,%]|\\.$", "", x)))
+  if (anyNA(v)) stop("Could not read a number from: ", paste(x[is.na(v)], collapse = ", "), call. = FALSE)
+  v
+}
+
+airport <- kb_table("Airport vs non-airport tipping",
+  "^- (Non-airport|Airport)[^:]*: mean tip \\$([0-9.]+), mean tip rate ([0-9.]+)% \\(([0-9,]+) trips\\)",
+  c("group", "tip", "rate", "n"))
+distance <- kb_table("Trip distance and tipping",
+  "^- ([0-9+-]+) miles: mean tip \\$([0-9.]+), mean tip rate ([0-9.]+)%",
+  c("group", "tip", "rate"))
+fare <- kb_table("Fare level and tipping (YJ, weighted)",
+  "^- Pre-tip fare (.+): mean tip \\$([0-9.]+), weighted tip rate ([0-9.]+)%, zero tips ([0-9.]+)%",
+  c("group", "tip", "rate", "zero"))
+timing <- kb_table("Time of day and zero tips (YJ, weighted)",
+  "^- (Weekday|Weekend), (.+) \\([0-9-]+\\): zero-tip share ([0-9.]+)%, mean tip \\$([0-9.]+)",
+  c("day", "period", "zero", "tip"))
+
+p1 <- num(kb_value("Part 1 prediction model", "RMSE ([0-9.]+), MAE ([0-9.]+)"))
+yj <- num(kb_value("YJ prediction model", "RMSE ([0-9.]+), MAE ([0-9.]+)"))
+yj_coef <- kb_value("YJ prediction model", "predicted tip = (-?)\\$([0-9.]+) \\+ ([0-9.]+) x pre-tip fare")
+yj_coef <- c(intercept = num(yj_coef[2]) * if (yj_coef[1] == "-") -1 else 1, slope = num(yj_coef[3]))
+yj_max_fare <- 20   # the YJ model's scope, stated in the knowledge base
+predict_tip <- function(fare) yj_coef[["intercept"]] + yj_coef[["slope"]] * fare
+
+# ---- Chart style (YJ's palette) ---------------------------------------------------------------
+chart_blue <- "#175CD3"; chart_light <- "#A9C5EB"; chart_gold <- "#D9A420"
+plot_theme <- theme_minimal(base_size = 12) + theme(
+  panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+  axis.ticks = element_blank(), legend.position = "bottom", legend.title = element_blank(),
+  strip.text = element_text(face = "bold", hjust = 0))
+
+# Mean tip ($) and mean tip rate (%) side by side, one bar per group, in file order
+tip_and_rate_plot <- function(d, xlab, dodge = 1) {   # dodge = 2 staggers long x labels
+  long <- rbind(data.frame(group = d$group, metric = "Mean tip ($)", value = num(d$tip)),
+                data.frame(group = d$group, metric = "Mean tip rate (%)", value = num(d$rate)))
+  long$group <- factor(long$group, levels = unique(d$group))
+  long$label <- ifelse(long$metric == "Mean tip ($)", sprintf("$%.2f", long$value), sprintf("%.1f%%", long$value))
+  ggplot(long, aes(group, value)) + geom_col(fill = chart_blue, width = 0.6) +
+    geom_text(aes(label = label), vjust = -0.4, size = 3.3) +
+    facet_wrap(~metric, scales = "free_y") +
+    scale_x_discrete(guide = guide_axis(n.dodge = dodge)) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    labs(x = xlab, y = NULL) + plot_theme
+}
+
+card_plot <- function(title, id, note)
+  card(card_header(title), plotOutput(id, height = "260px"), card_footer(note))
+
+# ---- Pages ------------------------------------------------------------------------------------
+insights_page <- chat_nav_panel("Insights", icon = icon("chart-column"), content_width = "min(1200px, 100%)",
+  layout_column_wrap(width = 1/4,
+    value_box("Non-airport mean tip", paste0("$", airport$tip[airport$group == "Non-airport"]),
+              paste0(airport$rate[airport$group == "Non-airport"], "% of fare")),
+    value_box("Airport mean tip", paste0("$", airport$tip[airport$group == "Airport"]),
+              paste0(airport$rate[airport$group == "Airport"], "% of fare")),
+    value_box("Part 1 test RMSE", sprintf("$%.2f", p1[1]), "Non-airport trips, target <= $2"),
+    value_box("YJ validation RMSE", sprintf("$%.2f", yj[1]), "Fares up to $20, target <= $2")),
+  layout_column_wrap(width = 1/2,
+    card_plot("Airport vs non-airport", "airport_chart",
+              "JFK and LaGuardia trips tip more dollars but a smaller share of the fare."),
+    card_plot("Trip distance (miles)", "distance_chart",
+              "Longer trips: bigger tips in dollars, lower tip rate."),
+    card_plot("Pre-tip fare (YJ, weighted)", "fare_chart",
+              "Higher fares: bigger dollar tips, generally lower tip rate."),
+    card_plot("Zero card tips by time of day (YJ, weighted)", "time_chart",
+              "A recorded zero does not rule out a cash tip.")),
+  p(class = "text-muted small", "Descriptive associations from 2024 credit-card trips, not causal effects."))
+
+estimator_page <- chat_nav_panel("Tip estimator", icon = icon("calculator"), content_width = "min(1200px, 100%)",
+  layout_columns(col_widths = c(4, 8),
+    card(card_header("YJ model: estimate a recorded tip"),
+      numericInput("fare", "Pre-tip fare (USD)", 15, min = 0.01, max = yj_max_fare, step = 0.01, width = "100%"),
+      p(class = "text-muted small", "Total charges before the tip: fare, taxes, surcharges and tolls."),
+      uiOutput("prediction")),
+    card(card_header("Prediction line"), plotOutput("predict_chart", height = "300px"),
+      card_footer(sprintf("Predicted tip = $%.2f + %s x pre-tip fare, for fares up to $%d. Point estimate only; the YJ model has no independent holdout yet.",
+                          yj_coef[["intercept"]], format(yj_coef[["slope"]]), yj_max_fare)))))
+
+models_page <- chat_nav_panel("Models", icon = icon("scale-balanced"), content_width = "min(1200px, 100%)",
+  layout_column_wrap(width = 1/2,
+    card(card_header("Part 1: non-airport trips"),
+         layout_column_wrap(width = 1/2,
+           value_box("Test RMSE", sprintf("$%.3f", p1[1]), "Target <= $2.00"),
+           value_box("Test MAE", sprintf("$%.3f", p1[2]), "Target <= $1.50")),
+         markdown(kb_section("Part 1 prediction model"))),
+    card(card_header("YJ: fares up to $20"),
+         layout_column_wrap(width = 1/2,
+           value_box("Validation RMSE", sprintf("$%.3f", yj[1]), "Target <= $2.00"),
+           value_box("Validation MAE", sprintf("$%.3f", yj[2]), "Target <= $1.50")),
+         markdown(kb_section("YJ prediction model")))),
+  card(class = "border-warning", card_body(markdown(kb_section("Comparing the two models")))))
+
+sources_page <- chat_nav_panel("Sources", icon = icon("book"),
+  p("Everything in this app comes from this knowledge-base file, written by the last pipeline run."),
+  downloadButton("download_kb", "Download knowledge base (.md)"),
+  hr(), markdown(kb))
 
 # ---- Chat ------------------------------------------------------------------------------------
 # No numbers are written here: every figure must come from the retrieved text, so the app
@@ -59,12 +204,14 @@ Rules:
    splits. If asked which model is better, explain this.
 6. Airport and distance questions: report both the dollar tip and the tip rate (tip / fare).
 7. If a search returns nothing new, use what was retrieved earlier in this conversation.
+8. For a tip estimate on a specific fare, point the user to the Tip estimator page.
 "
 
 greeting <- chat_greeting(
   "## 2024 NYC Yellow Taxi tipping Q&A
 Ask about airport vs non-airport tipping, trip distance, fare level, time of day, or the two
-prediction models and their diagnostics.
+prediction models and their diagnostics. Charts, a tip estimator and model results are on the
+other pages in the menu.
 
 * How do airport trips compare with other trips, in dollars and as a tip rate?
 * Do longer trips tip a higher or lower percentage?
@@ -75,6 +222,7 @@ prediction models and their diagnostics.
 ui <- page_chat(
   title = "NYC Yellow Taxi tipping, 2024",
   id = "chat",
+  pages_navbar = list(insights_page, estimator_page, models_page, sources_page),
   theme = bs_theme(version = 5, preset = "shiny"))
 
 server <- function(input, output, session) {
@@ -85,6 +233,47 @@ server <- function(input, output, session) {
       "Findings from the 2024 NYC Yellow Taxi tipping pipeline: airport, distance, fare and",
       "time-of-day tipping; Part 1 and YJ prediction models, accuracy and diagnostics."))
   chat_server(id = "chat", client = client, greeting = greeting)
+
+  # Insights charts
+  output$airport_chart  <- renderPlot(tip_and_rate_plot(airport, NULL), res = 100)
+  output$distance_chart <- renderPlot(tip_and_rate_plot(distance, "Miles"), res = 100)
+  output$fare_chart     <- renderPlot(tip_and_rate_plot(fare, "Pre-tip fare", dodge = 2), res = 100)
+  output$time_chart <- renderPlot({
+    d <- transform(timing, zero = num(zero), period = factor(period, levels = unique(period)))
+    ggplot(d, aes(period, zero, fill = day)) + geom_col(position = position_dodge(0.7), width = 0.65) +
+      geom_text(aes(label = sprintf("%.1f%%", zero)), position = position_dodge(0.7), vjust = -0.4, size = 3) +
+      scale_fill_manual(values = c(Weekday = chart_blue, Weekend = chart_light)) +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+      labs(x = NULL, y = "Zero-tip share (%)") + plot_theme
+  }, res = 100)
+
+  # Tip estimator (YJ model)
+  fare_in <- reactive({
+    validate(need(isTRUE(input$fare > 0 && input$fare <= yj_max_fare),
+                  sprintf("Enter a positive fare no greater than $%d.", yj_max_fare)))
+    input$fare
+  })
+  output$prediction <- renderUI({
+    x <- fare_in(); y <- predict_tip(x)
+    tagList(h2(class = "text-primary", sprintf("$%.2f", y)),
+            p(sprintf("Estimated tip rate: %.1f%%", 100 * y / x)),
+            p(sprintf("Estimated total: $%.2f", x + y)))
+  })
+  output$predict_chart <- renderPlot({
+    x <- fare_in()
+    line <- data.frame(fare = seq(0.01, yj_max_fare, length.out = 200))
+    line$tip <- predict_tip(line$fare)
+    ggplot(line, aes(fare, tip)) + geom_area(fill = "#EAF2FD") +
+      geom_line(colour = chart_blue, linewidth = 1.2) +
+      annotate("segment", x = x, xend = x, y = 0, yend = predict_tip(x), colour = "#A4B4CA", linetype = "dashed") +
+      annotate("point", x = x, y = predict_tip(x), shape = 21, fill = chart_gold, colour = "white", size = 5) +
+      scale_x_continuous(labels = function(v) paste0("$", v), expand = expansion(mult = c(0, 0.03))) +
+      scale_y_continuous(labels = function(v) paste0("$", v), expand = expansion(mult = c(0, 0.05))) +
+      labs(x = "Pre-tip fare", y = "Predicted tip") + plot_theme
+  }, res = 100)
+
+  output$download_kb <- downloadHandler(filename = basename(kb_file),
+                                        content = function(file) file.copy(kb_file, file))
 }
 
 shinyApp(ui, server)

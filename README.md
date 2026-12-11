@@ -15,7 +15,7 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | Part 1 report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | YJ analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
-| Dashboard | not started | The chat app has no plots, filters, or controls yet. |
+| Dashboard | `final/chat_app.r` (pages next to the chat) | Done. YJ's Shiny dashboard merged in: insights charts, tip estimator, model results, knowledge base. All figures read from `taxi_insights_kb.md`. |
 | Presentation | `old ideas/Dave/Part 2 RAG and Chat/DS6306_NYC_Taxi_Final_Presentation.pptx` | Outdated. Covers January 2024 only. |
 | Video | not in repo | Not done. 8 minutes, both members present. |
 
@@ -25,7 +25,7 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 final/                          Current work: one pipeline, one chat app
   taxi-pipeline.rmd             Download, clean, sample, model, write knowledge base (the reference)
   build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
-  chat_app.r                    Shiny chat app over the store (calls Gemini)
+  chat_app.r                    Shiny app: chat over the store (calls Gemini) + dashboard pages
   pipeline_output/              Last run: log, knowledge base, retrieval store
   end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
 old ideas/
