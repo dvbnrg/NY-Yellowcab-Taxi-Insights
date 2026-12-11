@@ -11,11 +11,10 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | Piece | Location | Status |
 |-------|----------|--------|
 | End-to-end pipeline (data, models, knowledge base) | [`final/taxi-pipeline.rmd`](final/taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `final/pipeline_output/`. |
-| Chat app (RAG + Gemini) | `final/build_store.r`, `final/chat_app.r` | Runs. The retrieval store matches the current knowledge-base file. |
+| App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. The retrieval store matches the current knowledge-base file. |
 | Part 1 report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | YJ analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
-| Dashboard | `final/chat_app.r` (pages next to the chat) | Done. YJ's Shiny dashboard merged in: insights charts, tip estimator, model results, knowledge base. All figures read from `taxi_insights_kb.md`. |
 | Presentation | `old ideas/Dave/Part 2 RAG and Chat/DS6306_NYC_Taxi_Final_Presentation.pptx` | Outdated. Covers January 2024 only. |
 | Video | not in repo | Not done. 8 minutes, both members present. |
 
@@ -26,13 +25,13 @@ final/                          Current work: one pipeline, one chat app
   taxi-pipeline.rmd             Download, clean, sample, model, write knowledge base (the reference)
   build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
   chat_app.r                    Shiny app: chat over the store (calls Gemini) + dashboard pages
-  pipeline_output/              Last run: log, knowledge base, retrieval store
+  pipeline_output/              Last run: log, knowledge base (taxi_insights_kb.md), retrieval store
   end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
-  YJ/                           YJ's EDA and regression scripts and deck
+  YJ/                           YJ's EDA and regression scripts, deck, and original Shiny dashboard
 Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
 DS_6306_Final_TAXI_Project.md   Assignment brief
 ```
@@ -71,18 +70,30 @@ Rscript -e 'rmarkdown::render("taxi-pipeline.rmd")'
 ```
 
 - Downloads the 12 monthly 2024 Parquet files from Hugging Face (about 700 MB) into a scratch folder, then deletes that folder when the run ends. It needs about 1 GB free while running.
-- Writes the knitted HTML plus a run log and `taxi_insights_kb.md` to `pipeline_output/`.
+- Writes the knitted HTML next to the `.rmd`, and a run log plus `taxi_insights_kb.md` to `pipeline_output/`.
 - Needs no API keys. Packages: `DBI`, `duckdb` (default engine), `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car`, `vctrs`. Set `engine: "arrow"` to use `arrow` instead.
 - For a quick check, set `test_months: 1` or `sample_scale: 0.5` in the YAML params.
 
-## Running the Chat App
+## Running the App
+
+The app has five pages:
+
+| Page | What it shows |
+|------|---------------|
+| Chat (home) | Ask questions about the findings. Answers come only from the retrieval store. |
+| Insights | Airport, distance, fare-level and time-of-day charts, plus headline numbers. |
+| Tip estimator | Enter a pre-tip fare (up to $20) and get YJ's predicted tip, tip rate and total. |
+| Models | Part 1 and YJ accuracy against the course targets, and their scope. |
+| Sources | The knowledge-base file every number comes from, with a download button. |
+
+Every number on the pages is read from `pipeline_output/taxi_insights_kb.md`. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
 
 1. Add your key to `~/.Renviron`:
    ```
    GEMINI_API_KEY=your-key-here
    ```
    `GOOGLE_API_KEY` is accepted as a fallback.
-2. Install packages: `shiny`, `bslib`, `shinychat`, `ellmer`, `ragnar`, `DBI`, `duckdb`, `S7`, `dplyr`, `stringr`, `tibble`.
+2. Install packages: `shiny`, `bslib`, `shinychat` (a recent version, for the extra pages), `ellmer`, `ragnar`, `ggplot2`, `DBI`, `duckdb`, `S7`, `dplyr`, `stringr`, `tibble`.
 3. Build the store and start the app, from `final/`:
 
 ```bash
@@ -92,20 +103,26 @@ Rscript -e 'shiny::runApp("chat_app.r")'
 ```
 
 - `build_store.r` reads `pipeline_output/taxi_insights_kb.md`, embeds it with `gemini-embedding-001`, and runs a 4-question retrieval check. It skips the build if the store already matches the file.
-- Rebuild the store after any new pipeline run. The app answers only from the store, so it can lag behind the pipeline until you do.
+- Rebuild the store after any new pipeline run. The pages update at once, but the chat answers only from the store, so it lags until you rebuild. The app logs a warning at start-up when the two don't match.
+- The app stops with a clear message if the knowledge-base file is missing a section it needs, for example after a run with `run_yj: false`.
+
+Optional settings (environment variables):
+
+| Variable | Default | Used by |
+|----------|---------|---------|
+| `TAXI_KB_FILE` | `pipeline_output/taxi_insights_kb.md` | `build_store.r`, `chat_app.r` |
+| `TAXI_KB_STORE` | `pipeline_output/taxi_insights.ragnar.duckdb` | `build_store.r`, `chat_app.r` |
 
 ## Remaining Work
 
 1. Add answer-quality evaluation to the RAG check, such as groundedness, alongside retrieval hit rate. The brief requires two or more metrics.
-2. Add a dashboard: airport and distance plots, model summary, and filters or controls in the Shiny app.
-3. Get YJ's independent holdout before quoting its RMSE as final.
-4. Replace the January-only presentation with one that uses the full-year results.
-5. Record the 8-minute video.
+2. Get YJ's independent holdout before quoting its RMSE as final.
+3. Replace the January-only presentation with one that uses the full-year results.
+4. Record the 8-minute video.
 
 ## Known Issues
 
 - **Older docs point to old paths.** `final/end_to_end_pipeline.md` refers to `combined/` and `Part 1 EDA and Modeling/`. Its status claims predate the current run.
-- **Script comments use old names.** `build_store.r` and `chat_app.r` mention `pipeline.Rmd`, `build_store.R`, and `chat_app.R`. The actual files are `taxi-pipeline.rmd`, `build_store.r`, and `chat_app.r`.
 - **Unused store file.** `final/pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
 - **Stale root files.** `project.Rproj` is a duplicate of a copy under `old ideas/`. `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
 - **Presentation is outdated.** The deck in `old ideas/` covers January 2024 with older numbers.
