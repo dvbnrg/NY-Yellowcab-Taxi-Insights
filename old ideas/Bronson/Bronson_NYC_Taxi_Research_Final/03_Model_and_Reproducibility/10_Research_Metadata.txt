@@ -1,0 +1,16 @@
+Research Project: NYC Taxi Zero-Tip Prediction
+Researcher: Bronson Pada
+Model: Binary Logistic Regression
+Target: Recorded Zero-Tip Classification
+Export Date: 2026-12-11 22:37:09.594601
+R Version: R version 4.5.2 (2025-10-31 ucrt)
+Total Analytical Dataset: 29,874,316
+Training Observations: 21,714,145
+October Validation Observations: 2,800,391
+Independent Test Observations: 5,359,780
+Classification Threshold: 0.10
+Independent Test ROC AUC: 0.624543
+Independent Test PR AUC: 0.146023
+Independent Test Precision Lift: 4.598268
+Independent Test PR AUC Lift: 2.541797
+Independent Test ECE: 0.9473 percentage points

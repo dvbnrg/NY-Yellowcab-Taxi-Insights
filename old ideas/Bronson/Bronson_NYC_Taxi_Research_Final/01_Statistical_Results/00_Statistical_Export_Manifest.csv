@@ -1,0 +1,16 @@
+"File","Records","File_Size_Bytes","Exists"
+"01_Independent_Test_Dataset_Audit.csv",1,90,TRUE
+"02_Independent_Test_Prediction_Audit.csv",1,192,TRUE
+"03_ROC_AUC_Comparison.csv",2,130,TRUE
+"04_Precision_Recall_Comparison.csv",2,236,TRUE
+"05_Independent_Test_Confusion_Matrix.csv",2,86,TRUE
+"06_Independent_Test_Classification_Metrics.csv",1,321,TRUE
+"07_Independent_Test_Calibration_Metrics.csv",1,270,TRUE
+"08_Independent_Test_Calibration_Deciles.csv",10,1167,TRUE
+"09_Validation_Calibration_Deciles.csv",10,1161,TRUE
+"10_Calibration_ECE_Comparison.csv",2,188,TRUE
+"11_Final_Performance_Summary.csv",17,1172,TRUE
+"12_Research_Findings.csv",12,600,TRUE
+"13_Research_Limitations.csv",9,919,TRUE
+"14_Variance_Inflation_Factors.csv",11,517,TRUE
+"15_Classification_Threshold_Analysis.csv",43,6185,TRUE

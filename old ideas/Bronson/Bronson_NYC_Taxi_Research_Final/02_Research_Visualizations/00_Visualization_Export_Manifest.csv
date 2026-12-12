@@ -1,0 +1,7 @@
+"File","Width_Pixels","Height_Pixels","DPI","File_Size_Bytes","Exists"
+"01_ROC_Curve_Comparison.png",3600,2400,300,78671,TRUE
+"02_Precision_Recall_Comparison.png",3600,2400,300,71614,TRUE
+"03_Calibration_Comparison.png",3600,2400,300,76539,TRUE
+"04_Validation_Confusion_Matrix.png",3600,2400,300,126717,TRUE
+"05_Independent_Test_Confusion_Matrix.png",3600,2400,300,127972,TRUE
+"06_Final_Model_Performance.png",3600,2400,300,74113,TRUE

@@ -1,0 +1,3 @@
+"Dataset","Observations","ROC_AUC"
+"October Validation",2800391,0.616986255538874
+"Independent Test",5359780,0.624543133006308

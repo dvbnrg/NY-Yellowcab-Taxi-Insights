@@ -1,0 +1,2 @@
+"total_observations","mean_predicted_probability","observed_zero_tip_rate","brier_score","baseline_brier","brier_skill_score","calibration_gap"
+5359780,0.0531549412224053,0.0574488131975566,0.0528231689072927,0.0541484470597489,0.0244749060115029,-0.00429387197515136

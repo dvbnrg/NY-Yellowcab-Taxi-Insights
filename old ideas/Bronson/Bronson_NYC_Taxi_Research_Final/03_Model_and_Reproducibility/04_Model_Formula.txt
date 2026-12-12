@@ -1,0 +1,3 @@
+zero_tip ~ trip_distance + fare_amount + passenger_count + trip_duration + 
+    airport_trip + hour_sin + hour_cos + day_sin + day_cos + 
+    month_sin + month_cos

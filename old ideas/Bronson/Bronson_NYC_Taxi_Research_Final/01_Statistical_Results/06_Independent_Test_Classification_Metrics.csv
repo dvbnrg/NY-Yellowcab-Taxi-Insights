@@ -1,0 +1,2 @@
+"Dataset","Observations","Threshold","Accuracy","Precision","Recall","Specificity","F1","Balanced_Accuracy","Baseline_Accuracy","Precision_Lift"
+"Independent Test",5359780,0.1,0.924289243215207,0.264165036286009,0.178034055073998,0.969773748992204,0.212711303743857,0.573903902033101,0.942551186802443,4.59826794641676
