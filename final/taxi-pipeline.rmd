@@ -546,6 +546,7 @@ for (i in seq_along(MONTHS)) {
 
 part1_sample <- bind_rows(p1_parts) %>%
   left_join(select(zones, PULocationID = LocationID, PUBorough = Borough), by = "PULocationID")
+rm(p1_parts)   # every data frame held here stays in memory to the end; free each once used
 set_status("3. Sample", "Part 1", "Done", paste(fmt_n(nrow(part1_sample)), "trips"))
 
 if (run_yj) {
@@ -554,10 +555,12 @@ if (run_yj) {
   yj_sampling <- bind_rows(yj_sampling)
   yj_train_all <- yj_all[yj_all$split == "Train", ]
   yj_valid_all <- yj_all[yj_all$split == "Validation", ]
+  rm(yj_parts, yj_all, s)
   set_status("3. Sample", "YJ", "Done",
              paste(fmt_n(nrow(yj_train_all)), "train,", fmt_n(nrow(yj_valid_all)),
                    "validation; test sealed"))
 } else set_status("3. Sample", "YJ", "Partial", "skipped")
+gc()
 ```
 
 ```{r step3-yj-audit, eval = run_yj}
@@ -619,6 +622,8 @@ taxi <- part1_sample %>%
     dist_bin     = cut(trip_distance, c(0, 1, 2, 5, 10, 20, Inf),
                        labels = c("0-1", "1-2", "2-5", "5-10", "10-20", "20+"))
   )
+rm(part1_sample); gc()
+n_taxi <- nrow(taxi)   # the knowledge-base file quotes it after taxi is freed (Step 7)
 ```
 
 **Leakage checks.** Part 1: if `total_amount` left out the tip on some trips, `pre_tip` would
@@ -743,6 +748,7 @@ knitr::kable(yj_fare, digits = 3, caption = "YJ: tipping by pre-tip fare band (w
 yj_time <- yj_summary(yj_broad, day_type, time_period)
 knitr::kable(yj_time, digits = 3, caption = "YJ: tipping by day type and time of day (weighted)")
 
+rm(yj_broad); gc()
 ggplot(yj_time, aes(time_period, zero_tip_pct, fill = day_type)) +
   geom_col(position = "dodge") +
   labs(title = "Share of card trips with a recorded tip of $0", x = NULL,
@@ -978,7 +984,7 @@ stability <- bind_rows(lapply(candidates, split_check), .id = "candidate") %>%
             .groups = "drop")
 knitr::kable(stability, digits = 3, caption = "Raw test error over ten 80/20 splits")
 final_stab <- stability[stability$candidate == "6. + pre-tip total", ]
-gc(); log_line("models", "stability done (R memory ", mem_mb(), " MB)")
+rm(taxi, nonair, step_train); gc(); log_line("models", "stability done (R memory ", mem_mb(), " MB)")
 set_status("7. Selection and stability", "Part 1", "Done",
            paste0("final RMSE over 10 splits: ", round(final_stab$rmse_raw_min, 3), " to ",
                   round(final_stab$rmse_raw_max, 3)))
@@ -1074,7 +1080,9 @@ robust_df <- data.frame(term = rownames(robust), unclass(robust), row.names = NU
 knitr::kable(subset(robust_df, !grepl("^hour_f", term)), digits = 4,
              caption = "Robust coefficients (hour terms hidden)")
 car::vif(train_fit, type = "terms")
-rm(diag_df, robust); gc()
+rm(diag_df, robust, train_fit, diag_train, flagged)
+final$train <- final$test <- NULL   # only final$scores is used from here on
+gc()
 log_line("diagnostics", "done (R memory ", mem_mb(), " MB)")
 set_status("8. Final model and diagnostics", "Part 1", "Done",
            paste0("diagnostics on a ", fmt_n(n_train), "-trip subsample"))
@@ -1099,8 +1107,17 @@ yj_coverage <- data.frame(
   weighted_share_pct = 100 * c(sum(yj_train$sampling_weight) / sum(yj_train_all$sampling_weight),
                                sum(yj_valid$sampling_weight) / sum(yj_valid_all$sampling_weight)))
 knitr::kable(yj_coverage, digits = 1, caption = "YJ: share of trips inside the $20 scope")
+yj_n_eligible <- nrow(yj_train_all) + nrow(yj_valid_all)   # quoted in the knowledge-base file
+rm(yj_train_all, yj_valid_all); gc()
 
+# One lm() for the assumption tests below, which need an lm object. Every other YJ fit (10 CV
+# folds, 3 influence refits) uses this closed form: same coefficients as lm() for one
+# predictor, without lm()'s copies of the data.
 yj_fit <- lm(tip_amount ~ pre_tip_amount, data = yj_train)
+yj_ols <- function(x, y) {
+  slope <- sum((x - mean(x)) * (y - mean(y))) / sum((x - mean(x))^2)
+  c(intercept = mean(y) - slope * mean(x), slope = slope)
+}
 
 yj_score <- function(y, p, w = rep(1, length(y))) {
   e <- y - p
@@ -1136,8 +1153,8 @@ for (r in seq_len(YJ_REPEATS)) {
   })
   pred <- numeric(nrow(yj_train))
   for (k in seq_len(YJ_K)) {
-    f_k <- lm(tip_amount ~ pre_tip_amount, data = yj_train[fold != k, ])
-    pred[fold == k] <- predict(f_k, yj_train[fold == k, ])
+    b <- yj_ols(yj_train$pre_tip_amount[fold != k], yj_train$tip_amount[fold != k])
+    pred[fold == k] <- b[["intercept"]] + b[["slope"]] * yj_train$pre_tip_amount[fold == k]
   }
   cv_rows[[r]] <- cbind(rep = r, yj_score(yj_train$tip_amount, pred))
 }
@@ -1159,15 +1176,23 @@ yj_robust <- coeftest(yj_fit, vcov. = sandwich::vcovHC(yj_fit, type = "HC3"))
 knitr::kable(data.frame(term = rownames(yj_robust), unclass(yj_robust), row.names = NULL,
                         check.names = FALSE), digits = 4, caption = "YJ: coefficients, robust (HC3) errors")
 
-# Cook's distance sensitivity: drop flagged training trips, refit, score the same validation trips
-yj_cd <- cooks.distance(yj_fit)
-yj_sens <- bind_rows(lapply(list("All trips" = rep(FALSE, length(yj_cd)),
-                                 "Cook's D > 4/n" = yj_cd > 4 / length(yj_cd),
-                                 "|studentized| > 3" = abs(rstudent(yj_fit)) > 3), function(drop) {
-  f <- lm(tip_amount ~ pre_tip_amount, data = yj_train[!drop, ])
-  cbind(removed = sum(drop), intercept = coef(f)[[1]], slope = coef(f)[[2]],
-        yj_score(yj_valid$tip_amount, predict(f, yj_valid)))
+# Cook's distance sensitivity: drop flagged training trips, refit, score the same validation trips.
+# cooks.distance() and rstudent() build lm()'s full influence object; for one predictor both
+# have closed forms from the hat values h = 1/n + (x - mean x)^2 / Sxx (same values).
+x <- yj_train$pre_tip_amount; y <- yj_train$tip_amount; n <- length(y)
+e  <- residuals(yj_fit)
+h  <- 1 / n + (x - mean(x))^2 / sum((x - mean(x))^2)
+s2 <- sum(e^2) / (n - 2)
+yj_cd    <- e^2 / (2 * s2) * h / (1 - h)^2                                  # cooks.distance()
+yj_rstud <- e / sqrt(((n - 2) * s2 - e^2 / (1 - h)) / (n - 3) * (1 - h))   # rstudent()
+yj_sens <- bind_rows(lapply(list("All trips" = rep(FALSE, n),
+                                 "Cook's D > 4/n" = yj_cd > 4 / n,
+                                 "|studentized| > 3" = abs(yj_rstud) > 3), function(drop) {
+  b <- yj_ols(x[!drop], y[!drop])
+  cbind(removed = sum(drop), intercept = b[["intercept"]], slope = b[["slope"]],
+        yj_score(yj_valid$tip_amount, b[["intercept"]] + b[["slope"]] * yj_valid$pre_tip_amount))
 }), .id = "case")
+rm(x, y, e, h, yj_cd, yj_rstud); gc()
 knitr::kable(yj_sens, digits = 3, caption = "YJ: influence sensitivity (validation trips)")
 
 set.seed(YJ_SEED)
@@ -1177,6 +1202,8 @@ ggplot(yj_train[j, ], aes(pre_tip_amount, tip_amount)) +
   geom_abline(intercept = coefs[1], slope = coefs[2], colour = "firebrick", linewidth = 1) +
   labs(title = "YJ: tip vs pre-tip fare, with the fitted line (5,000 training trips)",
        x = "Pre-tip fare ($)", y = "Tip ($)")
+rm(yj_fit, yj_train, yj_valid); gc()
+log_line("yj", "diagnostics done (R memory ", mem_mb(), " MB)")
 ```
 
 ```{r step8-yj-status}
@@ -1452,7 +1479,7 @@ dist_lower_rate   <- tail(by_dist$mean_rate, 1) < by_dist$mean_rate[1]
 kb_dave <- c(
   "# NYC Yellow Taxi tips, 2024: Dave's findings (Part 1)",
   "",
-  paste(scope_line, "Part 1 analysis of", fmt_n(nrow(taxi)), "trips, equal per month."),
+  paste(scope_line, "Part 1 analysis of", fmt_n(n_taxi), "trips, equal per month."),
   "",
   "## Airport vs non-airport tipping",
   "",
@@ -1475,7 +1502,7 @@ kb_dave <- c(
 if (run_yj) kb_yj <- c(
   "# NYC Yellow Taxi tips, 2024: Yongjoon's findings (YJ)",
   "",
-  paste(scope_line, "YJ analysis of", fmt_n(nrow(yj_train_all) + nrow(yj_valid_all)),
+  paste(scope_line, "YJ analysis of", fmt_n(yj_n_eligible),
         "trips in its train and validation partitions, weighted to monthly volume."),
   "",
   "## Fare level and tipping (YJ, weighted)",
@@ -1503,7 +1530,7 @@ kb_dave <- c(kb_dave,
   paste0("- Diagnostics: ", paste0(tests$test, " ", tolower(tests$verdict), collapse = "; "),
          ". Coefficient p-values use robust (HC3) standard errors."),
   paste0("- Diagnostics use a refit on ", fmt_n(n_train), " training trips (to fit in memory). Cook's distance: removing ",
-         fmt_n(sum(flagged)), " influential trips moves test RMSE from ",
+         fmt_n(cooks_tbl$n_flagged), " influential trips moves test RMSE from ",
          round(cooks_tbl$test_rmse_all, 3), " to ", round(cooks_tbl$test_rmse_without_flagged, 3), "."),
   "")
 if (run_yj) kb_yj <- c(kb_yj,
@@ -1617,7 +1644,7 @@ open_items <- data.frame(
            "Knowledge-base file written for the chat app (Step 10)",
            "January deck replaced with an updated presentation (Step 11)",
            "Repository cleanup and commit (Step 12)"),
-  resolved = c(run_yj && exists("yj_train_all"), FALSE, run_bronson && exists("br_perf"),
+  resolved = c(run_yj && exists("yj_perf"), FALSE, run_bronson && exists("br_perf"),
                kb_written, FALSE, FALSE))
 knitr::kable(open_items)
 ```
