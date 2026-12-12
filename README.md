@@ -14,6 +14,7 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. The retrieval store matches the current knowledge-base file. |
 | Part 1 report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | YJ analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
+| Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline | Done in his archive. Pipeline refit not yet run on real data. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
 | Presentation | `old ideas/Dave/Part 2 RAG and Chat/DS6306_NYC_Taxi_Final_Presentation.pptx` | Outdated. Covers January 2024 only. |
 | Video | not in repo | Not done. 8 minutes, both members present. |
@@ -32,6 +33,7 @@ old ideas/
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
   YJ/                           YJ's EDA and regression scripts, deck, and original Shiny dashboard
+  Bronson/                      Bronson's zero-tip logistic regression: script, archived results, decks
 Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
 DS_6306_Final_TAXI_Project.md   Assignment brief
 ```
@@ -58,7 +60,11 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 - Validation: RMSE 1.102, MAE 0.711. Repeated 5-fold CV RMSE 1.263.
 - No independent holdout has been used yet.
 
-**Do not compare the two models' RMSE.** They cover different trips and different splits.
+**Bronson model** (does a card trip record a $0 tip? trained Jan-Sep, tested on Nov-Dec)
+- His archived full-data run: test ROC AUC 0.625, PR AUC 0.146 (2.5 times the 5.7% share of $0 tips), precision 26%, recall 18% at threshold 0.10.
+- The pipeline refits it on a 200,000-trip Jan-Sep sample without the month terms and scores every Oct-Dec trip in DuckDB (`run_bronson: true`, engine `duckdb`). Its numbers will be close to, not equal to, his.
+
+**Do not compare the two models' RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
 
 ## Running the Pipeline
 
