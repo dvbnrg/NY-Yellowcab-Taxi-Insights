@@ -2,15 +2,16 @@
 #
 # Self-contained. Home page: the RAG chat over the store written by build_store.r. Extra pages
 # (merged from YJ's Shiny dashboard): tipping insights charts, a tip estimator, model results
-# and the knowledge base itself. Every figure on those pages is read from the knowledge-base
-# file written by taxi-pipeline.rmd, so the pages and the chat always show the same run.
+# and the knowledge base itself. Every figure on those pages is read from the insight files
+# written by taxi-pipeline.rmd (one per analysis: Dave, Yongjoon, Bronson), so the pages and
+# the chat always show the same run.
 # The app only reads the store and the file; it never builds or changes them.
 #
 # Run from a terminal, inside final/:
 #   Rscript -e 'shiny::runApp("chat_app.r")'
 #
 # Settings (environment variables):
-#   TAXI_KB_FILE   knowledge-base file from taxi-pipeline.rmd (default pipeline_output/taxi_insights_kb.md)
+#   TAXI_KB_DIR    folder holding the insight files (default pipeline_output)
 #   TAXI_KB_STORE  store from build_store.r (default pipeline_output/taxi_insights.ragnar.duckdb)
 #   GEMINI_API_KEY Gemini key, read from ~/.Renviron. GOOGLE_API_KEY is accepted. Never printed.
 
@@ -42,26 +43,32 @@ onStop(function() {
 })
 
 # ---- Knowledge base: the dashboard pages' only data source ----------------------------------
-kb_file <- Sys.getenv("TAXI_KB_FILE", "pipeline_output/taxi_insights_kb.md")
-if (!file.exists(kb_file))
-  stop("Knowledge-base file not found: ", kb_file,
-       ". Knit taxi-pipeline.rmd first, or set TAXI_KB_FILE.", call. = FALSE)
-kb <- readLines(kb_file, warn = FALSE)
-say("knowledge base: ", normalizePath(kb_file))
+# one insight file per analysis; Dave's is required, the others are used when present
+kb_dir <- Sys.getenv("TAXI_KB_DIR", "pipeline_output")
+kb_files <- file.path(kb_dir, c("taxi_insights_dave.md", "taxi_insights_yongjoon.md",
+                                "taxi_insights_bronson.md"))
+if (!file.exists(kb_files[1]))
+  stop("Insight file not found: ", kb_files[1], ". Knit taxi-pipeline.rmd first, or set TAXI_KB_DIR.",
+       call. = FALSE)
+kb_files <- kb_files[file.exists(kb_files)]
+kb <- unlist(lapply(kb_files, function(f) c(readLines(f, warn = FALSE), "")))
+say("knowledge base: ", paste(normalizePath(kb_files), collapse = ", "))
 
-# build_store.r stamps the store with the md5 of the file it was built from
+# build_store.r stamps the store with a fingerprint of the files it was built from
+kb_hash <- paste(basename(kb_files), unname(tools::md5sum(kb_files)), sep = ":", collapse = ";")
 stamp <- paste0(store_path, ".kbhash")
-if (!file.exists(stamp) || !identical(readLines(stamp, warn = FALSE)[1], unname(tools::md5sum(kb_file))))
-  say("WARNING: the store was not built from this knowledge-base file. Re-run build_store.r ",
+if (!file.exists(stamp) || !identical(readLines(stamp, warn = FALSE)[1], kb_hash))
+  say("WARNING: the store was not built from these insight files. Re-run build_store.r ",
       "so the chat and the dashboard pages show the same numbers.")
 
 # Lines of one "## title" section (bullets and text, no blank lines)
 kb_section <- function(title) {
   start <- match(paste("##", title), kb)
   if (is.na(start))
-    stop("Section '", title, "' is missing from ", kb_file,
+    stop("Section '", title, "' is missing from the insight files in ", kb_dir,
          ". Re-knit taxi-pipeline.rmd with the YJ part enabled.", call. = FALSE)
-  end <- c(which(startsWith(kb, "## ") & seq_along(kb) > start), length(kb) + 1)[1] - 1
+  # a section ends at the next heading, including the next file's "# " title
+  end <- c(which(grepl("^#{1,2} ", kb) & seq_along(kb) > start), length(kb) + 1)[1] - 1
   out <- kb[(start + 1):end]
   out[nzchar(out)]
 }
@@ -72,7 +79,7 @@ kb_table <- function(title, pattern, cols) {
   lines <- kb_section(title)
   m <- regmatches(lines, regexec(pattern, lines))
   m <- do.call(rbind, m[lengths(m) > 0])
-  if (is.null(m)) stop("No rows matched in section '", title, "' of ", kb_file, call. = FALSE)
+  if (is.null(m)) stop("No rows matched in section '", title, "' of the insight files", call. = FALSE)
   d <- as.data.frame(m[, -1, drop = FALSE], stringsAsFactors = FALSE)
   setNames(d, cols)
 }
@@ -80,7 +87,7 @@ kb_value <- function(title, pattern) {
   lines <- kb_section(title)
   hit <- regmatches(lines, regexec(pattern, lines))
   hit <- hit[lengths(hit) > 0]
-  if (!length(hit)) stop("Value not found in section '", title, "' of ", kb_file, call. = FALSE)
+  if (!length(hit)) stop("Value not found in section '", title, "' of the insight files", call. = FALSE)
   hit[[1]][-1]
 }
 num <- function(x) {   # "$1,234.50" / "12.5%" / "1.141." (end of sentence) -> number
@@ -108,6 +115,10 @@ yj_coef <- kb_value("YJ prediction model", "predicted tip = (-?)\\$([0-9.]+) \\+
 yj_coef <- c(intercept = num(yj_coef[2]) * if (yj_coef[1] == "-") -1 else 1, slope = num(yj_coef[3]))
 yj_max_fare <- 20   # the YJ model's scope, stated in the knowledge base
 predict_tip <- function(fare) yj_coef[["intercept"]] + yj_coef[["slope"]] * fare
+# Bronson's zero-tip model: optional (only when its insight file is present)
+has_bronson <- "## Bronson zero-tip model" %in% kb
+if (has_bronson) br <- num(kb_value("Bronson zero-tip model",
+  "ROC AUC ([0-9.]+), PR AUC ([0-9.]+) \\(([0-9.]+) times"))
 
 # ---- Chart style (YJ's palette) ---------------------------------------------------------------
 chart_blue <- "#175CD3"; chart_light <- "#A9C5EB"; chart_gold <- "#D9A420"
@@ -175,10 +186,16 @@ models_page <- chat_nav_panel("Models", icon = icon("scale-balanced"), content_w
            value_box("Validation RMSE", sprintf("$%.3f", yj[1]), "Target <= $2.00"),
            value_box("Validation MAE", sprintf("$%.3f", yj[2]), "Target <= $1.50")),
          markdown(kb_section("YJ prediction model")))),
-  card(class = "border-warning", card_body(markdown(kb_section("Comparing the two models")))))
+  if (has_bronson)
+    card(card_header("Bronson: will the tip be $0?"),
+         layout_column_wrap(width = 1/2,
+           value_box("Test ROC AUC", sprintf("%.3f", br[1]), "0.5 = coin flip"),
+           value_box("Test PR AUC", sprintf("%.3f", br[2]), sprintf("%.1f times the $0-tip share", br[3]))),
+         markdown(kb_section("Bronson zero-tip model"))),
+  card(class = "border-warning", card_body(markdown(kb_section("Comparing the models")))))
 
 sources_page <- chat_nav_panel("Sources", icon = icon("book"),
-  p("Everything in this app comes from this knowledge-base file, written by the last pipeline run."),
+  p("Everything in this app comes from these insight files (one per analysis), written by the last pipeline run."),
   downloadButton("download_kb", "Download knowledge base (.md)"),
   hr(), markdown(kb))
 
@@ -202,6 +219,9 @@ Rules:
    holdout yet.
 5. Never compare Part 1's RMSE or MAE with YJ's. They cover different trips and different
    splits. If asked which model is better, explain this.
+   Bronson's model predicts whether a tip is $0 (a classifier scored by ROC AUC, precision
+   and recall), so it has no RMSE either. Each retrieved chunk names its analysis; say whose
+   finding you are quoting.
 6. Airport and distance questions: report both the dollar tip and the tip rate (tip / fare).
 7. If a search returns nothing new, use what was retrieved earlier in this conversation.
 8. For a tip estimate on a specific fare, point the user to the Tip estimator page.
@@ -209,9 +229,9 @@ Rules:
 
 greeting <- chat_greeting(
   "## 2024 NYC Yellow Taxi tipping Q&A
-Ask about airport vs non-airport tipping, trip distance, fare level, time of day, or the two
-prediction models and their diagnostics. Charts, a tip estimator and model results are on the
-other pages in the menu.
+Ask about airport vs non-airport tipping, trip distance, fare level, time of day, or the three
+prediction models (Dave's, Yongjoon's and Bronson's zero-tip model). Charts, a tip estimator
+and model results are on the other pages in the menu.
 
 * How do airport trips compare with other trips, in dollars and as a tip rate?
 * Do longer trips tip a higher or lower percentage?
@@ -272,8 +292,8 @@ server <- function(input, output, session) {
       labs(x = "Pre-tip fare", y = "Predicted tip") + plot_theme
   }, res = 100)
 
-  output$download_kb <- downloadHandler(filename = basename(kb_file),
-                                        content = function(file) file.copy(kb_file, file))
+  output$download_kb <- downloadHandler(filename = "taxi_insights_all.md",
+                                        content = function(file) writeLines(kb, file))
 }
 
 shinyApp(ui, server)

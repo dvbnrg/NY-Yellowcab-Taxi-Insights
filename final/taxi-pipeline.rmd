@@ -37,9 +37,9 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
   (`work_dir`) and deletes that folder when the knit ends, also when it stops on an error.
   It needs about 1 GB free there while it runs.
 - **What is kept:** the knitted HTML, plus small results in `output_dir`: the run log and
-  the knowledge-base file `taxi_insights_kb.md`.
-- **The chat app is separate.** This file stops at `taxi_insights_kb.md`. `build_store.r`
-  turns that file into the retrieval store, and `chat_app.r` serves the chat from the store.
+  one insight file per analysis (`taxi_insights_dave.md`, `_yongjoon.md`, `_bronson.md`).
+- **The chat app is separate.** This file stops at those insight files. `build_store.r`
+  turns those files into one retrieval store, and `chat_app.r` serves the chat from the store.
   This file never calls the Gemini API.
 - **Part 1 is the reference path.** It stops with a clear error if something it needs is missing.
 - **YJ is written out here, not run from its scripts.** Its cleaning rules, monthly sample,
@@ -1353,12 +1353,24 @@ RMSE.
 
 # Step 10: Knowledge base for the chat app (Part 2)
 
-The chat app answers from a store of text chunks. This step writes one Markdown file with
-this run's findings, so the app is grounded in current numbers rather than the January deck
-or the older write-up.
+The chat app answers from a store of text chunks. This step writes one Markdown file per
+analysis with this run's findings, so the app is grounded in current numbers rather than the
+January deck or the older write-up:
+
+| File | Analysis | Written when |
+|---|---|---|
+| `taxi_insights_dave.md` | Dave (Part 1): airport, distance, Part 1 model, how to compare the models | Always |
+| `taxi_insights_yongjoon.md` | Yongjoon (YJ): fare level, time of day, YJ model | `run_yj: true` |
+| `taxi_insights_bronson.md` | Bronson: zero-tip model | `run_bronson` runs |
+
+A file for an analysis this run skipped is deleted, so `build_store.r` never loads stale numbers.
 
 ```{r step10-kb-file}
-kb_file <- file.path(output_dir, "taxi_insights_kb.md")
+kb_files <- file.path(output_dir, c(dave = "taxi_insights_dave.md", yongjoon = "taxi_insights_yongjoon.md",
+                                    bronson = "taxi_insights_bronson.md"))
+names(kb_files) <- c("dave", "yongjoon", "bronson")
+scope_line <- paste0("Generated on ", Sys.Date(), " from all 12 months of 2024, credit card trips only ",
+                     "(cash tips are not recorded).")
 pct  <- function(x) sprintf("%.1f%%", 100 * x)
 usd  <- function(x) paste0(ifelse(x < 0, "-$", "$"), sprintf("%.2f", abs(x)))
 air  <- by_airport
@@ -1367,15 +1379,11 @@ air_lower_rate    <- air$mean_rate[air$is_airport] < air$mean_rate[!air$is_airpo
 dist_more_dollars <- tail(by_dist$mean_tip, 1)  > by_dist$mean_tip[1]
 dist_lower_rate   <- tail(by_dist$mean_rate, 1) < by_dist$mean_rate[1]
 
-kb <- c(
-  "# NYC Yellow Taxi tips, 2024: findings",
+# ---- Dave (Part 1)
+kb_dave <- c(
+  "# NYC Yellow Taxi tips, 2024: Dave's findings (Part 1)",
   "",
-  paste0("Generated on ", Sys.Date(), " from all 12 months of 2024, credit card trips only ",
-         "(cash tips are not recorded). Two analyses: Part 1 (", fmt_n(nrow(taxi)),
-         " trips, equal per month) and YJ (", if (run_yj) fmt_n(nrow(yj_train_all) + nrow(yj_valid_all)) else "not run",
-         " trips in its train and validation partitions, weighted to monthly volume)",
-         if (run_bronson) paste0(", plus Bronson's zero-tip model (trained on January-September, ",
-                                 "tested on every November-December card trip)") else "", "."),
+  paste(scope_line, "Part 1 analysis of", fmt_n(nrow(taxi)), "trips, equal per month."),
   "",
   "## Airport vs non-airport tipping",
   "",
@@ -1394,7 +1402,13 @@ kb <- c(
   paste0("- From the shortest to the longest trips, the mean tip ", if (dist_more_dollars) "rises" else "falls",
          " and the tip rate ", if (dist_lower_rate) "falls." else "rises."),
   "")
-if (run_yj) kb <- c(kb,
+# ---- Yongjoon (YJ)
+if (run_yj) kb_yj <- c(
+  "# NYC Yellow Taxi tips, 2024: Yongjoon's findings (YJ)",
+  "",
+  paste(scope_line, "YJ analysis of", fmt_n(nrow(yj_train_all) + nrow(yj_valid_all)),
+        "trips in its train and validation partitions, weighted to monthly volume."),
+  "",
   "## Fare level and tipping (YJ, weighted)",
   "",
   paste0("- Pre-tip fare ", yj_fare$fare_band, ": mean tip ", usd(yj_fare$mean_tip),
@@ -1407,7 +1421,7 @@ if (run_yj) kb <- c(kb,
          sprintf("%.1f%%", yj_time$zero_tip_pct), ", mean tip ", usd(yj_time$mean_tip), "."),
   "- A recorded zero does not rule out a cash tip.",
   "")
-kb <- c(kb,
+kb_dave <- c(kb_dave,
   "## Part 1 prediction model",
   "",
   "- Scope: non-airport pickups only. Airport trips are excluded. Training tips capped at $25; predictions below zero set to zero.",
@@ -1423,7 +1437,7 @@ kb <- c(kb,
          fmt_n(sum(flagged)), " influential trips moves test RMSE from ",
          round(cooks_tbl$test_rmse_all, 3), " to ", round(cooks_tbl$test_rmse_without_flagged, 3), "."),
   "")
-if (run_yj) kb <- c(kb,
+if (run_yj) kb_yj <- c(kb_yj,
   "## YJ prediction model",
   "",
   paste0("- Scope: trips with a pre-tip fare of $20 or less (", round(yj_coverage$weighted_share_pct[1]),
@@ -1435,7 +1449,12 @@ if (run_yj) kb <- c(kb,
   "")
 if (run_bronson) {
   or_of <- function(term) br_or$odds_ratio[br_or$term == term]
-  kb <- c(kb,
+  kb_bronson <- c(
+  "# NYC Yellow Taxi tips, 2024: Bronson's findings",
+  "",
+  paste(scope_line, "Bronson's zero-tip model: trained on January-September, tested on every",
+        "November-December card trip."),
+  "",
   "## Bronson zero-tip model",
   "",
   "- Question: does a credit card trip record a tip of $0? Logistic regression, not tip dollars.",
@@ -1455,26 +1474,39 @@ if (run_bronson) {
   "- A recorded $0 may still hide a cash tip. Odds ratios are associations, not causes.",
   "")
 }
-kb <- c(kb,
-  "## Comparing the two models",
+kb_dave <- c(kb_dave,
+  "## Comparing the models",
   "",
   "- Do not compare Part 1's and YJ's RMSE. They cover different trips (YJ only fares of $20 or less) and different splits.",
-  if (run_bronson) "- Bronson's model predicts whether a tip is $0, so it has no RMSE. It is scored with ROC AUC, precision and recall instead.")
-writeLines(kb, kb_file)
-log_line("kb", "wrote ", kb_file, " (", length(kb), " lines)")
+  "- Bronson's model predicts whether a tip is $0, so it has no RMSE. It is scored with ROC AUC, precision and recall instead.")
+
+# write each analysis's file; delete the file of an analysis this run skipped
+kb_out <- list(dave = kb_dave, yongjoon = if (run_yj) kb_yj, bronson = if (run_bronson) kb_bronson)
+for (k in names(kb_files)) {
+  if (is.null(kb_out[[k]])) {
+    if (file.exists(kb_files[[k]])) { unlink(kb_files[[k]]); log_line("kb", "removed stale ", kb_files[[k]]) }
+  } else {
+    writeLines(kb_out[[k]], kb_files[[k]])
+    log_line("kb", "wrote ", kb_files[[k]], " (", length(kb_out[[k]]), " lines)")
+  }
+}
+# the single file earlier versions wrote; build_store.r no longer reads it
+old_kb <- file.path(output_dir, "taxi_insights_kb.md")
+if (file.exists(old_kb)) { unlink(old_kb); log_line("kb", "removed old ", old_kb) }
 ```
 
 ```{r step10-status}
-kb_written <- file.exists(kb_file)
+kb_written <- file.exists(kb_files[["dave"]])
 set_status("10. Knowledge base", "Part 2", if (kb_written) "Done" else "Partial",
-           "knowledge-base file written; build_store.r makes the store")
+           paste0("written: ", paste(basename(kb_files[file.exists(kb_files)]), collapse = ", "),
+                  "; build_store.r makes the store"))
 ```
 
-**Hand-off to the chat app.** This file stops at `taxi_insights_kb.md`. Two separate scripts
+**Hand-off to the chat app.** This file stops at the three insight files. Two separate scripts
 take it from there, each run from a terminal in the folder that holds `pipeline_output`:
 
 ```
-Rscript build_store.r                       # knowledge-base file -> store, plus a retrieval check
+Rscript build_store.r                       # insight files -> one store, plus a retrieval check
 Rscript -e 'shiny::runApp("chat_app.r")'    # serves the chat from the store
 ```
 
