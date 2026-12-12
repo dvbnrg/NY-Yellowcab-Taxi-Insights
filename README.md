@@ -12,11 +12,11 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 |-------|----------|--------|
 | End-to-end pipeline (data, models, knowledge base) | [`final/taxi-pipeline.rmd`](final/taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `final/pipeline_output/`. |
 | App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
-| Part 1 report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
-| YJ analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
+| Dave's report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
+| Yongjoon's analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
 | Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline (`run_bronson`) | Done in his archive. Pipeline refit not yet run on real data; `taxi_insights_bronson.md` holds his archived numbers until then. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
-| Presentation | `old ideas/Dave/Part 2 RAG and Chat/DS6306_NYC_Taxi_Final_Presentation.pptx` | Outdated. Covers January 2024 only. |
+| Presentation | [`final/DS6306_Final_Presentation_6min.pptx`](final/DS6306_Final_Presentation_6min.pptx) | Done. 10 slides covering Dave, Yongjoon and Bronson, with timed speaker notes (about 5 minutes). Numbers match the pipeline run. `final/DS6306_Combined_Final_Presentation.pptx` is a longer 8-minute version without Bronson's model, using each analyst's original figures. |
 | Video | not in repo | Not done. 6 minutes. |
 
 ## Repository Layout
@@ -27,12 +27,14 @@ final/                          Current work: one pipeline, one chat app
   build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
   chat_app.r                    Shiny app: chat over the store (calls Gemini) + dashboard pages
   pipeline_output/              Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store
+  DS6306_Final_Presentation_6min.pptx   Final deck: all three analyses, under 6 minutes
+  DS6306_Combined_Final_Presentation.pptx  Longer 8-minute deck (Dave and Yongjoon only)
   end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
-  YJ/                           YJ's EDA and regression scripts, deck, and original Shiny dashboard
+  YJ/                           Yongjoon's EDA and regression scripts, deck, and original Shiny dashboard
   Bronson/                      Bronson's zero-tip logistic regression: script, archived results, decks
 Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
 DS_6306_Final_TAXI_Project.md   Assignment brief
@@ -51,12 +53,12 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 - Mean tip rises from $2.30 (0 to 1 mile) to $14.81 (20+ miles).
 - Tip rate falls from 30.6% to 17.5% over the same range.
 
-**Part 1 model** (non-airport trips, tips capped at $25 in training)
+**Dave's model** (non-airport trips, tips capped at $25 in training)
 - Held-out test: RMSE 1.962, MAE 1.141. Targets (RMSE ≤ 2, MAE ≤ 1.5) met.
 - Ten random 80/20 splits: RMSE 1.906 to 1.984.
-- The Part 1 report's earlier run gave RMSE 1.949, MAE 1.155. The pipeline samples in DuckDB, so it draws a different sample.
+- Dave's report's earlier run gave RMSE 1.949, MAE 1.155. The pipeline samples in DuckDB, so it draws a different sample.
 
-**YJ model** (pre-tip fare of $20 or less, about 61% of weighted trips)
+**Yongjoon's model** (pre-tip fare of $20 or less, about 61% of weighted trips)
 - Validation: RMSE 1.102, MAE 0.711. Repeated 5-fold CV RMSE 1.263.
 - No independent holdout has been used yet.
 
@@ -68,7 +70,7 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 - The pipeline refits it on a 200,000-trip Jan-Sep sample without the month terms and scores every Oct-Dec trip in DuckDB (`run_bronson: true`, engine `duckdb`). Its numbers will be close to, not equal to, his.
 - A recorded $0 may still hide a cash tip, and odds ratios are associations, not causes.
 
-**Do not compare Part 1 and YJ RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
+**Do not compare Dave's and Yongjoon's RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
 
 ## Running the Pipeline
 
@@ -93,8 +95,8 @@ The app has five pages:
 |------|---------------|
 | Chat (home) | Ask questions about the findings. Answers come only from the retrieval store. |
 | Insights | Airport, distance, fare-level and time-of-day charts, plus headline numbers. |
-| Tip estimator | Enter a pre-tip fare (up to $20) and get YJ's predicted tip, tip rate and total. |
-| Models | Part 1 and YJ accuracy against the course targets, their scope, and a Bronson zero-tip card (AUC, PR AUC) when his file is present. |
+| Tip estimator | Enter a pre-tip fare (up to $20) and get Yongjoon's predicted tip, tip rate and total. |
+| Models | Dave's and Yongjoon's accuracy against the course targets, their scope, and a Bronson zero-tip card (AUC, PR AUC) when his file is present. |
 | Sources | The insight files every number comes from, with a download button. |
 
 Every number on the pages is read from the insight files in `pipeline_output/`. The Models page shows a Bronson card when his file is present. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
@@ -127,16 +129,15 @@ Optional settings (environment variables):
 ## Remaining Work
 
 1. Add answer-quality evaluation to the RAG check, such as groundedness, alongside retrieval hit rate. The brief requires two or more metrics.
-2. Get YJ's independent holdout before quoting its RMSE as final.
-3. Replace the January-only presentation with one that uses the full-year results of all three analyses (Dave, Yongjoon, Bronson).
-4. Record the 8-minute video.
+2. Get Yongjoon's independent holdout before quoting its RMSE as final.
+3. Record the 6-minute video.
 
 ## Known Issues
 
 - **Older docs point to old paths.** `final/end_to_end_pipeline.md` refers to `combined/` and `Part 1 EDA and Modeling/`. Its status claims predate the current run.
 - **Unused store file.** `final/pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
 - **Stale root files.** `project.Rproj` is a duplicate of a copy under `old ideas/`. `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
-- **Presentation is outdated.** The deck in `old ideas/` covers January 2024 with older numbers.
+- **Old decks in `old ideas/`.** They cover January 2024 or earlier numbers. Use the decks in `final/`.
 - **Untracked local config.** `.claude/` is not committed.
 
 ## Data
