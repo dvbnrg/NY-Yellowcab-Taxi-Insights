@@ -197,6 +197,9 @@ if (ENGINE == "duckdb") {
   DBI::dbExecute(con, sprintf("SET temp_directory = '%s'", file.path(work_dir, "duckdb_tmp")))
   DBI::dbExecute(con, "SET threads = 1")   # one thread: least memory, and a seeded sample repeats
   DBI::dbExecute(con, "SET preserve_insertion_order = false")   # lets large steps stream
+  # newer DuckDB keeps a cache of Parquet file data in memory; the files are read once per
+  # step, so the cache only holds memory a 1 GB machine needs elsewhere (older versions lack it)
+  try(DBI::dbExecute(con, "SET enable_external_file_cache = false"), silent = TRUE)
 }
 
 remove_work_dir <- function() {
@@ -577,14 +580,11 @@ br_split$zero_tip_pct <- 100 * br_split$zero_tips / br_split$trips
 knitr::kable(br_split[, c("split", "trips", "zero_tip_pct")], digits = 2,
              format.args = list(big.mark = ","), caption = "Bronson: eligible trips per split")
 
-# training sample: drawn in SQL, so only these trips reach R
-br_train <- DBI::dbGetQuery(con, sprintf(
-  "SELECT * FROM (SELECT * FROM br_trips WHERE pickup_month <= 9)
-   USING SAMPLE reservoir(%d ROWS) REPEATABLE (%d)", as.integer(BR_TRAIN_N), BR_SEED))
-log_line("bronson", fmt_n(nrow(br_train)), " training trips loaded (R memory ", mem_mb(), " MB)")
+# the training sample itself is drawn in Step 8, just before the fit, so it is not held in
+# memory while Part 1 and YJ run
 set_status("3. Sample", "Bronson", "Done",
-           paste(fmt_n(nrow(br_train)), "of", fmt_n(br_split$trips[br_split$split == "Train"]),
-                 "Jan-Sep trips"))
+           paste(fmt_n(min(BR_TRAIN_N, br_split$trips[br_split$split == "Train"])), "of",
+                 fmt_n(br_split$trips[br_split$split == "Train"]), "Jan-Sep trips (drawn in Step 8)"))
 ```
 
 ```{r step3-bronson-skip, eval = !run_bronson}
@@ -909,15 +909,48 @@ step_train$tip_amount <- pmin(step_train$tip_amount, TIP_CAP)
 set.seed(SEED)
 step_train <- droplevels(step_train[sample(nrow(step_train), min(STEP_N, nrow(step_train))), ])
 
+# Stepwise AIC by the same rules as step(direction = "both"), without refitting lm().
+# step() fits a new lm() for every candidate at every step, each with its own copies of the
+# data, which ran a 1 GB machine out of memory. Here the full design matrix is built once and
+# reduced to X'X and X'y; every candidate model is then a small solve on those. The AIC is
+# extractAIC()'s for lm (n log(RSS/n) + 2 x coefficients), so the path matches step().
+lean_step <- function(upper, data) {
+  mf <- model.frame(upper, data)
+  X  <- model.matrix(attr(mf, "terms"), mf)
+  y  <- model.response(mf)
+  labels <- attr(attr(mf, "terms"), "term.labels")
+  cols <- split(seq_len(ncol(X))[-1], attr(X, "assign")[-1])   # columns of each term; 1 = intercept
+  XtX <- crossprod(X); Xty <- drop(crossprod(X, y)); yy <- sum(y^2); n <- length(y)
+  rm(X, mf)
+  aic <- function(set) {
+    j <- c(1, unlist(cols[set], use.names = FALSE))
+    b <- tryCatch(solve(XtX[j, j, drop = FALSE], Xty[j]), error = function(e) NULL)
+    if (is.null(b)) return(Inf)   # a singular candidate is never picked
+    n * log((yy - sum(b * Xty[j])) / n) + 2 * length(j)
+  }
+  cur <- integer(0); cur_aic <- aic(cur)
+  path <- data.frame(Step = "", AIC = cur_aic)
+  repeat {
+    moves <- c(lapply(setdiff(seq_along(labels), cur), function(t) list(step = paste("+", labels[t]), set = c(cur, t))),
+               lapply(cur, function(t) list(step = paste("-", labels[t]), set = setdiff(cur, t))))
+    if (!length(moves)) break
+    a <- vapply(moves, function(m) aic(m$set), numeric(1))
+    if (min(a) >= cur_aic - 1e-7) break   # same stopping rule as step()
+    best <- moves[[which.min(a)]]
+    cur <- best$set; cur_aic <- min(a)
+    path <- rbind(path, data.frame(Step = best$step, AIC = cur_aic))
+  }
+  rhs <- if (length(cur)) labels[sort(cur)] else "1"
+  list(formula = reformulate(rhs, response = deparse(upper[[2]])), path = path)
+}
+
 step_upper <- tip_amount ~ poly(log_distance, 2, raw = TRUE) + hour_f + PUBorough +
   duration_min + fare_amount + pre_tip
-step_null  <- lm(tip_amount ~ 1, data = step_train)
-log_line("stepwise", "start: ", fmt_n(nrow(step_train)), " training trips")
-step_fit <- step(step_null, scope = list(lower = ~ 1, upper = step_upper),
-                 direction = "both", trace = 0)
-step_formula <- formula(step_fit)
-path <- step_fit$anova
-rm(step_null, step_fit, step_data, step_idx); gc()
+log_line("stepwise", "start: ", fmt_n(nrow(step_train)), " training trips (R memory ", mem_mb(), " MB)")
+step_res <- lean_step(step_upper, step_train)
+step_formula <- step_res$formula
+path <- step_res$path
+rm(step_res, step_data, step_idx); gc()
 log_line("stepwise", "done (R memory ", mem_mb(), " MB)")
 
 knitr::kable(data.frame(step = seq_len(nrow(path)) - 1,
@@ -1171,6 +1204,12 @@ saw. His fit used all 21.7 million training trips with `biglm`; a 200,000-trip s
 nearly the same coefficients for 10 terms and fits in 1 GB.
 
 ```{r step8-bronson-fit, eval = run_bronson}
+# training sample: drawn in SQL, so only these trips reach R
+br_train <- DBI::dbGetQuery(con, sprintf(
+  "SELECT * FROM (SELECT * FROM br_trips WHERE pickup_month <= 9)
+   USING SAMPLE reservoir(%d ROWS) REPEATABLE (%d)", as.integer(BR_TRAIN_N), BR_SEED))
+log_line("bronson", fmt_n(nrow(br_train)), " training trips loaded (R memory ", mem_mb(), " MB)")
+
 BR_TERMS <- c("trip_distance", "fare_amount", "passenger_count", "trip_duration", "airport_trip",
               "hour_sin", "hour_cos", "day_sin", "day_cos")
 br_formula <- reformulate(BR_TERMS, response = "zero_tip")
