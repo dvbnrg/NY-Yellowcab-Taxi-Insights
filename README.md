@@ -14,6 +14,7 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. The retrieval store matches the current knowledge-base file. |
 | Part 1 report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | YJ analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
+| Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline | Done in his archive. Pipeline refit not yet run on real data. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
 | Presentation | `old ideas/Dave/Part 2 RAG and Chat/DS6306_NYC_Taxi_Final_Presentation.pptx` | Outdated. Covers January 2024 only. |
 | Video | not in repo | Not done. 8 minutes, both members present. |
@@ -25,13 +26,14 @@ final/                          Current work: one pipeline, one chat app
   taxi-pipeline.rmd             Download, clean, sample, model, write knowledge base (the reference)
   build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
   chat_app.r                    Shiny app: chat over the store (calls Gemini) + dashboard pages
-  pipeline_output/              Last run: log, knowledge base (taxi_insights_kb.md), retrieval store
+  pipeline_output/              Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store
   end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
   YJ/                           YJ's EDA and regression scripts, deck, and original Shiny dashboard
+  Bronson/                      Bronson's zero-tip logistic regression: script, archived results, decks
 Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
 DS_6306_Final_TAXI_Project.md   Assignment brief
 ```
@@ -58,7 +60,11 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 - Validation: RMSE 1.102, MAE 0.711. Repeated 5-fold CV RMSE 1.263.
 - No independent holdout has been used yet.
 
-**Do not compare the two models' RMSE.** They cover different trips and different splits.
+**Bronson model** (does a card trip record a $0 tip? trained Jan-Sep, tested on Nov-Dec)
+- His archived full-data run: test ROC AUC 0.625, PR AUC 0.146 (2.5 times the 5.7% share of $0 tips), precision 26%, recall 18% at threshold 0.10.
+- The pipeline refits it on a 200,000-trip Jan-Sep sample without the month terms and scores every Oct-Dec trip in DuckDB (`run_bronson: true`, engine `duckdb`). Its numbers will be close to, not equal to, his.
+
+**Do not compare the two models' RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
 
 ## Running the Pipeline
 
@@ -70,7 +76,7 @@ Rscript -e 'rmarkdown::render("taxi-pipeline.rmd")'
 ```
 
 - Downloads the 12 monthly 2024 Parquet files from Hugging Face (about 700 MB) into a scratch folder, then deletes that folder when the run ends. It needs about 1 GB free while running.
-- Writes the knitted HTML next to the `.rmd`, and a run log plus `taxi_insights_kb.md` to `pipeline_output/`.
+- Writes the knitted HTML next to the `.rmd`, and a run log plus one insight file per analysis to `pipeline_output/`: `taxi_insights_dave.md` (always), `taxi_insights_yongjoon.md` (`run_yj`) and `taxi_insights_bronson.md` (`run_bronson`). A skipped analysis's file is deleted so the store never picks up stale numbers.
 - Needs no API keys. Packages: `DBI`, `duckdb` (default engine), `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car`, `vctrs`. Set `engine: "arrow"` to use `arrow` instead.
 - For a quick check, set `test_months: 1` or `sample_scale: 0.5` in the YAML params.
 
@@ -86,7 +92,7 @@ The app has five pages:
 | Models | Part 1 and YJ accuracy against the course targets, and their scope. |
 | Sources | The knowledge-base file every number comes from, with a download button. |
 
-Every number on the pages is read from `pipeline_output/taxi_insights_kb.md`. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
+Every number on the pages is read from the insight files in `pipeline_output/`. The Models page shows a Bronson card when his file is present. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
 
 1. Add your key to `~/.Renviron`:
    ```
@@ -102,7 +108,7 @@ Rscript build_store.r
 Rscript -e 'shiny::runApp("chat_app.r")'
 ```
 
-- `build_store.r` reads `pipeline_output/taxi_insights_kb.md`, embeds it with `gemini-embedding-001`, and runs a 4-question retrieval check. It skips the build if the store already matches the file.
+- `build_store.r` reads all three insight files (Dave's is required, Yongjoon's and Bronson's are used when present) into one store, tags each chunk with its analysis, embeds them with `gemini-embedding-001`, and runs a retrieval check (4 questions, plus one per optional file). It skips the build if the store already matches the exact set of files.
 - Rebuild the store after any new pipeline run. The pages update at once, but the chat answers only from the store, so it lags until you rebuild. The app logs a warning at start-up when the two don't match.
 - The app stops with a clear message if the knowledge-base file is missing a section it needs, for example after a run with `run_yj: false`.
 
@@ -110,7 +116,7 @@ Optional settings (environment variables):
 
 | Variable | Default | Used by |
 |----------|---------|---------|
-| `TAXI_KB_FILE` | `pipeline_output/taxi_insights_kb.md` | `build_store.r`, `chat_app.r` |
+| `TAXI_KB_DIR` | `pipeline_output` | `build_store.r`, `chat_app.r` (folder holding the insight files) |
 | `TAXI_KB_STORE` | `pipeline_output/taxi_insights.ragnar.duckdb` | `build_store.r`, `chat_app.r` |
 
 ## Remaining Work

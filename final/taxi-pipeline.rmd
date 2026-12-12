@@ -14,6 +14,7 @@ params:
   output_dir: "pipeline_output"   # small results kept after the run
   cleanup: true            # delete the work folder (downloads included) when the knit ends, even on error
   run_yj: true             # false skips the YJ workstream
+  run_bronson: true        # false skips Bronson's zero-tip model (needs engine duckdb and all 12 months)
   data_url: "https://huggingface.co/datasets/oddzilla/NY-Yellow-Cab-Taxi/resolve/main"
   zone_url: "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
   engine: "duckdb"         # duckdb (default: SQL over the files, memory-capped) | arrow
@@ -36,16 +37,19 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
   (`work_dir`) and deletes that folder when the knit ends, also when it stops on an error.
   It needs about 1 GB free there while it runs.
 - **What is kept:** the knitted HTML, plus small results in `output_dir`: the run log and
-  the knowledge-base file `taxi_insights_kb.md`.
-- **The chat app is separate.** This file stops at `taxi_insights_kb.md`. `build_store.r`
-  turns that file into the retrieval store, and `chat_app.r` serves the chat from the store.
+  one insight file per analysis (`taxi_insights_dave.md`, `_yongjoon.md`, `_bronson.md`).
+- **The chat app is separate.** This file stops at those insight files. `build_store.r`
+  turns those files into one retrieval store, and `chat_app.r` serves the chat from the store.
   This file never calls the Gemini API.
 - **Part 1 is the reference path.** It stops with a clear error if something it needs is missing.
 - **YJ is written out here, not run from its scripts.** Its cleaning rules, monthly sample,
   model, cross-validation and diagnostics follow YJ's method, in condensed form (see Step 2
   for the differences). Expect its numbers to be close to, not identical with, YJ's report.
-- **Two workstreams, two scopes.** Part 1 and YJ fit different trips and score on different
-  splits. Their headline numbers are never compared in this file.
+- **Bronson is written out here too.** His zero-tip logistic regression
+  (`old ideas/Bronson/`) is refit on a sample of January-September trips and scored on every
+  October-December trip inside DuckDB, so it fits in 1 GB. Month terms are dropped (see Step 8).
+- **Three workstreams, three questions.** Part 1 and YJ predict tip dollars on different trips
+  and splits; Bronson predicts whether a tip is $0. Their headline numbers are never compared.
 
 Status key: **Done** = runs and is reported; **Partial** = runs but a dependency or result is
 missing; **Open** = not done. Each step records the status *this run* found.
@@ -97,10 +101,16 @@ if (!ok_core) stop("Packages missing: ",
                          collapse = ", "))
 
 run_yj  <- isTRUE(params$run_yj)
+# Bronson's split is by month (train Jan-Sep, validate Oct, test Nov-Dec) and runs in DuckDB SQL
+run_bronson <- isTRUE(params$run_bronson) && ENGINE == "duckdb" && params$test_months == 0
+bronson_skip <- if (!isTRUE(params$run_bronson)) "skipped (run_bronson: false)" else
+  if (ENGINE != "duckdb") "skipped: needs engine duckdb" else
+  if (params$test_months != 0) "skipped: needs all 12 months (test_months: 0)" else ""
 
 set_status("0. Environment", "Part 1", "Done")
 set_status("0. Environment", "YJ", if (run_yj) "Done" else "Partial",
            if (!run_yj) "YJ skipped (run_yj: false)" else "")
+set_status("0. Environment", "Bronson", if (run_bronson) "Done" else "Partial", bronson_skip)
 ```
 
 ```{r libraries}
@@ -133,6 +143,13 @@ YJ_PER_MONTH  <- round(25000 * SCALE)
 YJ_FARE_LIMIT <- 20       # pre-tip fare scope, fixed during YJ's exploration
 YJ_K          <- 5        # cross-validation folds
 YJ_REPEATS    <- 2
+
+# Bronson
+BR_SEED      <- 42
+BR_TRAIN_N   <- round(200000 * SCALE)   # Jan-Sep training sample; Oct-Dec are scored in full
+BR_AIRPORTS  <- c(1, 132, 138)          # EWR, JFK, LaGuardia, at pickup or dropoff
+BR_MAX_MIN   <- 240                     # duration cap added here; his script had none
+BR_THRESHOLDS <- seq(0.02, 0.30, by = 0.005)   # threshold grid, chosen on October
 
 hf_url     <- params$data_url   # folder holding yellow_tripdata_2024-MM.parquet
 zone_url   <- params$zone_url
@@ -244,25 +261,28 @@ set_status("1. Acquire raw data", "All", "Done", "12 months downloaded this run"
 
 # Step 2: Clean and filter
 
-| Filter | Part 1 | YJ |
-|---|---|---|
-| Pickup year and month match file | — | Yes |
-| Credit card (`payment_type = 1`) | Yes | Yes |
-| Standard metered rate (`RatecodeID = 1`) | — | Yes |
-| Required fields complete | — | Yes |
-| Tip ≥ 0, fare > 0, total > 0 | Yes (tip < $50) | Yes |
-| Distance | 0–50 miles | > 0 |
-| Duration | 1–120 min | > 0 |
-| Passengers | 1–6 | 1–6 |
-| Known zones | Yes | IDs 1–263 |
-| Pre-tip fare rebuilt from components, > 0 | — | Yes |
-| Speed ≤ 100 mph | — | Yes |
-| Exact duplicate records removed | — | Yes |
+| Filter | Part 1 | YJ | Bronson |
+|---|---|---|---|
+| Pickup year and month match file | — | Yes | Pickup in 2024 |
+| Credit card (`payment_type = 1`) | Yes | Yes | Yes |
+| Standard metered rate (`RatecodeID = 1`) | — | Yes | — |
+| Required fields complete | — | Yes | — |
+| Tip ≥ 0, fare > 0, total > 0 | Yes (tip < $50) | Yes | Tip ≥ 0, fare > 0 |
+| Distance | 0–50 miles | > 0 | > 0 |
+| Duration | 1–120 min | > 0 | 0–240 min |
+| Passengers | 1–6 | 1–6 | 1–6 |
+| Known zones | Yes | IDs 1–263 | Pickup and dropoff not missing |
+| Pre-tip fare rebuilt from components, > 0 | — | Yes | — |
+| Speed ≤ 100 mph | — | Yes | — |
+| Exact duplicate records removed | — | Yes | — |
 
 **YJ, condensed here.** YJ's own script also keeps trips over 100 mph that cross a daylight
 saving change, runs a time zone check and stops on an unknown vendor. Here, trips from
 vendors other than 1 and 2 are dropped at the pre-tip step (its fare formula covers only
 those two), and the speed rule has no daylight saving exception.
+
+**Bronson, as in his script, plus one change.** His script set no upper limit on duration;
+a few trips run for days and would drive `trip_duration`. Here trips over 4 hours are dropped.
 
 ```{r step2-filters}
 # Both workstreams filter inside the engine (DuckDB or arrow), before any trips are loaded
@@ -433,13 +453,48 @@ set_status("2. Clean and filter", "YJ", if (run_yj) "Done" else "Partial",
            if (run_yj) "condensed rules; removal audit in Step 3" else "skipped")
 ```
 
+```{r step2-bronson, eval = run_bronson}
+# Bronson: one DuckDB view over all 12 files with his filters and features. Nothing is loaded
+# into R here; Step 3 samples training trips and Step 8 scores October-December in SQL.
+br_files <- paste0("[", paste(sprintf("'%s'", gsub("'", "''", normalizePath(month_paths))),
+                              collapse = ", "), "]")
+DBI::dbExecute(con, sprintf("
+  CREATE OR REPLACE VIEW br_trips AS
+  SELECT CAST(tip_amount = 0 AS INTEGER)                   AS zero_tip,
+         trip_distance, fare_amount, passenger_count,
+         epoch(tpep_dropoff_datetime - tpep_pickup_datetime) / 60.0 AS trip_duration,
+         CAST(PULocationID IN (%1$s) OR DOLocationID IN (%1$s) AS INTEGER) AS airport_trip,
+         month(tpep_pickup_datetime)                       AS pickup_month,
+         -- hour and weekday as points on a circle, so 23:00 sits next to 00:00
+         sin(2 * pi() * hour(tpep_pickup_datetime) / 24)      AS hour_sin,
+         cos(2 * pi() * hour(tpep_pickup_datetime) / 24)      AS hour_cos,
+         sin(2 * pi() * dayofweek(tpep_pickup_datetime) / 7)  AS day_sin,
+         cos(2 * pi() * dayofweek(tpep_pickup_datetime) / 7)  AS day_cos
+  FROM read_parquet(%2$s)
+  WHERE payment_type = 1 AND tip_amount >= 0 AND fare_amount > 0 AND trip_distance > 0
+    AND isfinite(tip_amount) AND isfinite(fare_amount) AND isfinite(trip_distance)
+    AND passenger_count BETWEEN 1 AND 6
+    AND PULocationID IS NOT NULL AND DOLocationID IS NOT NULL
+    AND tpep_dropoff_datetime > tpep_pickup_datetime
+    AND epoch(tpep_dropoff_datetime - tpep_pickup_datetime) <= %3$d * 60
+    AND tpep_pickup_datetime >= '2024-01-01' AND tpep_pickup_datetime < '2025-01-01'",
+  paste(BR_AIRPORTS, collapse = ", "), br_files, BR_MAX_MIN))
+set_status("2. Clean and filter", "Bronson", "Done", "his filters plus a 4-hour duration cap")
+```
+
+```{r step2-bronson-skip, eval = !run_bronson}
+set_status("2. Clean and filter", "Bronson", "Partial", bronson_skip)
+```
+
 # Step 3: Sample
 
-| | Part 1 | YJ |
-|---|---|---|
-| Size | 200,000 | 300,000 (25,000 per month) |
-| Method | Equal per month, seed 42 | Equal per month, weighted back to monthly volume, seed 6306 |
-| Split | 80/20 at model time | 60/20/20 train / validation / sealed test |
+| | Part 1 | YJ | Bronson |
+|---|---|---|---|
+| Size | 200,000 | 300,000 (25,000 per month) | 200,000 training trips; every Oct-Dec trip scored |
+| Method | Equal per month, seed 42 | Equal per month, weighted back to monthly volume, seed 6306 | Random over Jan-Sep, seed 42 |
+| Split | 80/20 at model time | 60/20/20 train / validation / sealed test | By month: train Jan-Sep, validate Oct, test Nov-Dec |
+
+Bronson's split is the only one in this file that tests on later months than it trains on.
 
 Each month is filtered inside arrow and only the trips that pass are loaded, one month at a
 time. Each workstream draws from its own random-number stream, so turning YJ off
@@ -511,16 +566,45 @@ knitr::kable(yj_audit_total, digits = 2, caption = "YJ: records removed per clea
 knitr::kable(yj_sampling, digits = 1, caption = "YJ: eligible trips and sampling weight per month")
 ```
 
+```{r step3-bronson, eval = run_bronson}
+# one pass over all eligible trips: counts and zero-tip rate per month (also Step 5's plot)
+br_months <- DBI::dbGetQuery(con, "
+  SELECT pickup_month AS month, COUNT(*) AS trips, AVG(zero_tip) AS zero_tip_rate
+  FROM br_trips GROUP BY pickup_month ORDER BY pickup_month")
+br_months$split <- cut(br_months$month, c(0, 9, 10, 12), labels = c("Train", "Validation", "Test"))
+br_split <- aggregate(cbind(trips, zero_tips = trips * zero_tip_rate) ~ split, br_months, sum)
+br_split$zero_tip_pct <- 100 * br_split$zero_tips / br_split$trips
+knitr::kable(br_split[, c("split", "trips", "zero_tip_pct")], digits = 2,
+             format.args = list(big.mark = ","), caption = "Bronson: eligible trips per split")
+
+# training sample: drawn in SQL, so only these trips reach R
+br_train <- DBI::dbGetQuery(con, sprintf(
+  "SELECT * FROM (SELECT * FROM br_trips WHERE pickup_month <= 9)
+   USING SAMPLE reservoir(%d ROWS) REPEATABLE (%d)", as.integer(BR_TRAIN_N), BR_SEED))
+log_line("bronson", fmt_n(nrow(br_train)), " training trips loaded (R memory ", mem_mb(), " MB)")
+set_status("3. Sample", "Bronson", "Done",
+           paste(fmt_n(nrow(br_train)), "of", fmt_n(br_split$trips[br_split$split == "Train"]),
+                 "Jan-Sep trips"))
+```
+
+```{r step3-bronson-skip, eval = !run_bronson}
+set_status("3. Sample", "Bronson", "Partial", bronson_skip)
+```
+
 # Step 4: Features
 
-| Feature | Part 1 | YJ |
-|---|---|---|
-| Distance | `log_distance`, quadratic | Not used |
-| Airport flag | Yes (JFK, LaGuardia) | Descriptive only |
-| Hour and day | Yes | Descriptive; not a model input |
-| Borough | Yes (`PUBorough`) | Not used |
-| Duration | Yes | Not used |
-| Pre-tip total | Yes (total − tip) | Yes, rebuilt from fare components; the only model predictor |
+| Feature | Part 1 | YJ | Bronson |
+|---|---|---|---|
+| Distance | `log_distance`, quadratic | Not used | Miles, linear |
+| Airport flag | Yes (JFK, LaGuardia, pickup only) | Descriptive only | Yes (EWR, JFK, LaGuardia, pickup **or** dropoff) |
+| Hour and day | Yes | Descriptive; not a model input | Sine and cosine of hour and weekday |
+| Borough | Yes (`PUBorough`) | Not used | Not used |
+| Duration | Yes | Not used | Yes |
+| Fare | Pre-tip total (total − tip) | Pre-tip fare, rebuilt from components; the only model predictor | `fare_amount` |
+| Passengers | Yes | Not used | Yes |
+
+Bronson's airport flag is broader than Part 1's, so "airport trip" means different trips in
+the two analyses. His features are built in the DuckDB view in Step 2.
 
 ```{r step4-features}
 taxi <- part1_sample %>%
@@ -671,6 +755,21 @@ Recorded zero does not rule out a cash tip, which the data never records.
 set_status("5. Exploratory insights", "Part 1", "Done")
 set_status("5. Exploratory insights", "YJ", if (run_yj) "Done" else "Partial",
            if (!run_yj) "skipped" else "")
+```
+
+## Zero tips by month (Bronson)
+
+All eligible card trips, not a sample. The shading marks his split.
+
+```{r step5-bronson, eval = run_bronson}
+ggplot(br_months, aes(factor(month.abb[month], levels = month.abb), 100 * zero_tip_rate, fill = split)) +
+  geom_col() +
+  labs(title = "Share of card trips with a recorded tip of $0, by month", x = NULL,
+       y = "Zero-tip trips (%)", fill = NULL)
+```
+
+```{r step5-bronson-status}
+set_status("5. Exploratory insights", "Bronson", if (run_bronson) "Done" else "Partial", bronson_skip)
 ```
 
 # Step 6: Baseline and model progression (Part 1)
@@ -1058,6 +1157,163 @@ set_status("8. Final model and diagnostics", "YJ", "Partial",
 any 2024 split, including the sealed one, is not fully independent of that choice. A final
 claim needs data outside that exploration.
 
+## Bronson final (zero-tip logistic regression)
+
+Does a card trip record a $0 tip? Logistic regression on
+`trip_distance + fare_amount + passenger_count + trip_duration + airport_trip + hour_sin + hour_cos + day_sin + day_cos`,
+fitted on `r fmt_n(BR_TRAIN_N)` random January-September trips. October picks the
+classification threshold; November-December is the independent test. Both are scored on every
+eligible trip, inside DuckDB.
+
+**Changed from his script:** the month sine and cosine terms are dropped. Fitted on January to
+September only, they would score November and December with a seasonal pattern the model never
+saw. His fit used all 21.7 million training trips with `biglm`; a 200,000-trip sample gives
+nearly the same coefficients for 10 terms and fits in 1 GB.
+
+```{r step8-bronson-fit, eval = run_bronson}
+BR_TERMS <- c("trip_distance", "fare_amount", "passenger_count", "trip_duration", "airport_trip",
+              "hour_sin", "hour_cos", "day_sin", "day_cos")
+br_formula <- reformulate(BR_TERMS, response = "zero_tip")
+br_fit <- glm(br_formula, family = binomial, data = br_train, model = FALSE, y = FALSE)
+br_coef <- coef(br_fit)
+# the SQL scoring below needs every coefficient; NA means two inputs carry the same information
+if (anyNA(br_coef)) stop("Bronson: coefficient not estimable: ", paste(names(br_coef)[is.na(br_coef)], collapse = ", "))
+
+# odds ratios with 95% Wald intervals
+br_ci <- confint.default(br_fit)
+br_or <- data.frame(term = names(br_coef), coefficient = br_coef, odds_ratio = exp(br_coef),
+                    or_low = exp(br_ci[, 1]), or_high = exp(br_ci[, 2]),
+                    p_value = summary(br_fit)$coefficients[, 4], row.names = NULL)
+knitr::kable(br_or, digits = 4, caption = "Bronson: odds of a $0 tip (odds ratio > 1 = more likely)")
+
+# the hour terms together: odds of a $0 tip peak at one hour and bottom out 12 hours later
+br_peak_hour <- unname((atan2(br_coef["hour_sin"], br_coef["hour_cos"]) * 24 / (2 * pi)) %% 24)
+br_hour_or   <- unname(exp(2 * sqrt(br_coef["hour_sin"]^2 + br_coef["hour_cos"]^2)))
+
+br_vif <- car::vif(br_fit)
+knitr::kable(data.frame(term = names(br_vif), VIF = br_vif, row.names = NULL), digits = 2,
+             caption = "Bronson: variance inflation factors (above 5 would be a concern)")
+rm(br_fit, br_train); gc()
+log_line("bronson", "fitted (R memory ", mem_mb(), " MB)")
+```
+
+```{r step8-bronson-score, eval = run_bronson}
+# Write the fitted model as SQL and score October-December in DuckDB. R gets back only counts
+# per (split, probability bin), at most a few hundred thousand small rows.
+br_lp <- paste(sprintf("%.17g", br_coef[1]),
+               paste(sprintf("(%.17g) * %s", br_coef[-1], names(br_coef)[-1]), collapse = " + "),
+               sep = " + ")
+DBI::dbExecute(con, sprintf("
+  CREATE OR REPLACE TABLE br_scored AS
+  SELECT CASE WHEN pickup_month = 10 THEN 'Validation' ELSE 'Test' END AS split,
+         zero_tip, 1 / (1 + exp(-(%s))) AS p
+  FROM br_trips WHERE pickup_month >= 10", br_lp))
+
+# counts per probability bin (5 decimals): enough for AUC, curves and thresholds
+br_bins <- DBI::dbGetQuery(con, "
+  SELECT split, round(p, 5) AS p, SUM(zero_tip) AS pos, COUNT(*) - SUM(zero_tip) AS neg
+  FROM br_scored GROUP BY split, round(p, 5)")
+# calibration: ten equal-size groups by predicted probability, per split
+br_deciles <- DBI::dbGetQuery(con, "
+  SELECT split, decile, COUNT(*) AS trips, AVG(p) AS mean_predicted, AVG(zero_tip) AS observed_rate
+  FROM (SELECT split, zero_tip, p, ntile(10) OVER (PARTITION BY split ORDER BY p) AS decile
+        FROM br_scored)
+  GROUP BY split, decile ORDER BY split, decile")
+br_brier <- DBI::dbGetQuery(con, "
+  SELECT split, AVG((p - zero_tip) * (p - zero_tip)) AS brier, AVG(zero_tip) AS rate,
+         AVG(p) AS mean_predicted
+  FROM br_scored GROUP BY split")
+DBI::dbExecute(con, "DROP TABLE br_scored")
+log_line("bronson", "scored ", fmt_n(sum(br_bins$pos + br_bins$neg)), " Oct-Dec trips (R memory ",
+         mem_mb(), " MB)")
+
+# ROC and precision-recall from the binned counts, highest probability first
+br_curve <- function(b) {
+  b <- b[order(-b$p), ]
+  P <- sum(b$pos); N <- sum(b$neg)
+  tp <- cumsum(b$pos); fp <- cumsum(b$neg)
+  fp_prev <- c(0, head(fp, -1)); tp_prev <- c(0, head(tp, -1))
+  list(
+    curve = data.frame(p = b$p, tpr = tp / P, fpr = fp / N, precision = tp / (tp + fp)),
+    # AUC: trapezoids treat tied probabilities as half right
+    auc   = sum((fp - fp_prev) * (tp + tp_prev) / 2) / (P * N),
+    # PR AUC as average precision: precision at each bin, weighted by the zero tips it adds
+    pr_auc = sum(b$pos * tp / (tp + fp)) / P,
+    base  = P / (P + N))
+}
+br_curves <- lapply(split(br_bins, br_bins$split), br_curve)
+
+# metrics at a threshold t: predict "zero tip" when p >= t
+br_at <- function(b, t) {
+  tp <- sum(b$pos[b$p >= t]); fp <- sum(b$neg[b$p >= t])
+  fn <- sum(b$pos[b$p < t]);  tn <- sum(b$neg[b$p < t])
+  prec <- tp / (tp + fp); rec <- tp / (tp + fn); spec <- tn / (tn + fp)
+  data.frame(threshold = t, TP = tp, FP = fp, TN = tn, FN = fn,
+             accuracy = (tp + tn) / (tp + fp + tn + fn), precision = prec, recall = rec,
+             specificity = spec, F1 = 2 * prec * rec / (prec + rec),
+             balanced_accuracy = (rec + spec) / 2,
+             baseline_accuracy = 1 - (tp + fn) / (tp + fp + tn + fn),
+             precision_lift = prec / ((tp + fn) / (tp + fp + tn + fn)))
+}
+br_valid <- br_bins[br_bins$split == "Validation", ]
+br_grid <- do.call(rbind, lapply(BR_THRESHOLDS, function(t) br_at(br_valid, t)))
+br_t <- br_grid$threshold[which.max(br_grid$F1)]   # best F1 on October, as in his script
+br_class <- rbind(cbind(split = "Validation", br_at(br_valid, br_t)),
+                  cbind(split = "Test", br_at(br_bins[br_bins$split == "Test", ], br_t)))
+knitr::kable(br_class[, c("split", "threshold", "accuracy", "baseline_accuracy", "precision",
+                          "recall", "specificity", "F1", "balanced_accuracy", "precision_lift")],
+             digits = 3, caption = paste("Bronson: classification at threshold", br_t,
+                                         "(chosen on October by F1)"))
+knitr::kable(br_class[br_class$split == "Test", c("TP", "FP", "FN", "TN")],
+             format.args = list(big.mark = ","), row.names = FALSE,
+             caption = "Bronson: test confusion matrix (positive = $0 tip)")
+
+br_deciles$gap <- br_deciles$mean_predicted - br_deciles$observed_rate
+br_perf <- do.call(rbind, lapply(c("Validation", "Test"), function(sp) {
+  cv <- br_curves[[sp]]; bb <- br_brier[br_brier$split == sp, ]; d <- br_deciles[br_deciles$split == sp, ]
+  data.frame(split = sp, trips = sum(d$trips), zero_tip_rate = bb$rate, ROC_AUC = cv$auc,
+             PR_AUC = cv$pr_auc, PR_AUC_lift = cv$pr_auc / cv$base, brier = bb$brier,
+             brier_skill = 1 - bb$brier / (bb$rate * (1 - bb$rate)),
+             ECE = sum(d$trips * abs(d$gap)) / sum(d$trips))
+}))
+knitr::kable(br_perf, digits = 4, format.args = list(big.mark = ","),
+             caption = "Bronson: discrimination and calibration (every Oct-Dec trip)")
+
+# his archived run (full-data biglm, with month terms), to show how far this refit moves
+br_reference <- data.frame(split = c("Validation", "Test"), ref_ROC_AUC = c(0.6170, 0.6245),
+                           ref_PR_AUC = c(0.1287, 0.1460), ref_ECE = c(0.0107, 0.0095))
+knitr::kable(merge(br_perf[, c("split", "ROC_AUC", "PR_AUC", "ECE")], br_reference), digits = 4,
+             caption = "Bronson: this run vs his archived results (expected close, not equal)")
+```
+
+```{r step8-bronson-plots, eval = run_bronson, fig.height = 4}
+br_plot_df <- do.call(rbind, lapply(names(br_curves), function(sp)
+  cbind(split = sp, br_curves[[sp]]$curve)))
+ggplot(br_plot_df, aes(fpr, tpr, colour = split)) +
+  geom_line() + geom_abline(linetype = "dashed", colour = "grey50") +
+  coord_equal() +
+  labs(title = "Bronson: ROC curves", x = "False positive rate", y = "True positive rate", colour = NULL)
+ggplot(br_plot_df, aes(tpr, precision, colour = split)) +
+  geom_line() +
+  geom_hline(data = data.frame(split = names(br_curves),
+                               base = vapply(br_curves, `[[`, 0, "base")),
+             aes(yintercept = base, colour = split), linetype = "dashed") +
+  labs(title = "Bronson: precision-recall (dashed = share of $0 tips)", x = "Recall",
+       y = "Precision", colour = NULL)
+ggplot(br_deciles, aes(mean_predicted, observed_rate, colour = split)) +
+  geom_abline(linetype = "dashed", colour = "grey50") + geom_point() + geom_line() +
+  labs(title = "Bronson: calibration by decile of predicted probability",
+       x = "Mean predicted chance of a $0 tip", y = "Observed share of $0 tips", colour = NULL)
+```
+
+```{r step8-bronson-status}
+set_status("8. Final model and diagnostics", "Bronson", if (run_bronson) "Done" else "Partial",
+           if (run_bronson) paste0("test ROC AUC ", round(br_perf$ROC_AUC[br_perf$split == "Test"], 3),
+                                   " on every Nov-Dec trip") else bronson_skip)
+```
+
+`r if (run_bronson) paste0("**Reading it:** the model ranks a $0-tip trip above a tipped one ", round(100 * br_perf$ROC_AUC[br_perf$split == "Test"]), "% of the time (50% is a coin flip). Accuracy is below the always-predict-a-tip baseline, because $0 tips are only ", round(100 * br_perf$zero_tip_rate[br_perf$split == "Test"], 1), "% of test trips; precision lift and calibration are the useful measures. A recorded $0 may still hide a cash tip, and the odds ratios are associations, not causes.")`
+
 # Step 9: Final numbers and claims
 
 ```{r step9-headline}
@@ -1079,14 +1335,42 @@ set_status("9. Final numbers", "YJ", if (!is.null(yj_head)) "Done" else "Partial
 easier, lower-tip end) and different splits. YJ's lower RMSE does not mean a better model on
 the same trips.
 
+```{r step9-bronson, eval = run_bronson}
+br_test <- br_perf[br_perf$split == "Test", ]
+br_test_cls <- br_class[br_class$split == "Test", ]
+knitr::kable(data.frame(
+  workstream = "Bronson", question = "Is the recorded tip $0?",
+  split = "Nov-Dec, every eligible trip", ROC_AUC = br_test$ROC_AUC, PR_AUC_lift = br_test$PR_AUC_lift,
+  precision = br_test_cls$precision, recall = br_test_cls$recall, ECE = br_test$ECE,
+  caveat = "Recorded $0 can hide cash tips; modest discrimination"), digits = 3)
+set_status("9. Final numbers", "Bronson", "Done", "classification metrics; not comparable to RMSE")
+```
+
+Bronson's row answers a different question (whether a tip is $0, not how much), so it has no
+RMSE.
+
+`r if (run_bronson) paste0("**Where the analyses meet:** in his model the odds of a $0 tip peak around ", sprintf("%02d:00", round(br_peak_hour) %% 24), " (", round(br_hour_or, 2), " times the odds 12 hours later); compare YJ's time-of-day table in Step 5. Airport trips have ", round(br_or$odds_ratio[br_or$term == 'airport_trip'], 2), " times the odds of a $0 tip; Part 1 finds airport trips tip more dollars. His airport flag is broader than Part 1's (Step 4).")`
+
 # Step 10: Knowledge base for the chat app (Part 2)
 
-The chat app answers from a store of text chunks. This step writes one Markdown file with
-this run's findings, so the app is grounded in current numbers rather than the January deck
-or the older write-up.
+The chat app answers from a store of text chunks. This step writes one Markdown file per
+analysis with this run's findings, so the app is grounded in current numbers rather than the
+January deck or the older write-up:
+
+| File | Analysis | Written when |
+|---|---|---|
+| `taxi_insights_dave.md` | Dave (Part 1): airport, distance, Part 1 model, how to compare the models | Always |
+| `taxi_insights_yongjoon.md` | Yongjoon (YJ): fare level, time of day, YJ model | `run_yj: true` |
+| `taxi_insights_bronson.md` | Bronson: zero-tip model | `run_bronson` runs |
+
+A file for an analysis this run skipped is deleted, so `build_store.r` never loads stale numbers.
 
 ```{r step10-kb-file}
-kb_file <- file.path(output_dir, "taxi_insights_kb.md")
+kb_files <- file.path(output_dir, c(dave = "taxi_insights_dave.md", yongjoon = "taxi_insights_yongjoon.md",
+                                    bronson = "taxi_insights_bronson.md"))
+names(kb_files) <- c("dave", "yongjoon", "bronson")
+scope_line <- paste0("Generated on ", Sys.Date(), " from all 12 months of 2024, credit card trips only ",
+                     "(cash tips are not recorded).")
 pct  <- function(x) sprintf("%.1f%%", 100 * x)
 usd  <- function(x) paste0(ifelse(x < 0, "-$", "$"), sprintf("%.2f", abs(x)))
 air  <- by_airport
@@ -1095,13 +1379,11 @@ air_lower_rate    <- air$mean_rate[air$is_airport] < air$mean_rate[!air$is_airpo
 dist_more_dollars <- tail(by_dist$mean_tip, 1)  > by_dist$mean_tip[1]
 dist_lower_rate   <- tail(by_dist$mean_rate, 1) < by_dist$mean_rate[1]
 
-kb <- c(
-  "# NYC Yellow Taxi tips, 2024: findings",
+# ---- Dave (Part 1)
+kb_dave <- c(
+  "# NYC Yellow Taxi tips, 2024: Dave's findings (Part 1)",
   "",
-  paste0("Generated on ", Sys.Date(), " from all 12 months of 2024, credit card trips only ",
-         "(cash tips are not recorded). Two analyses: Part 1 (", fmt_n(nrow(taxi)),
-         " trips, equal per month) and YJ (", if (run_yj) fmt_n(nrow(yj_train_all) + nrow(yj_valid_all)) else "not run",
-         " trips in its train and validation partitions, weighted to monthly volume)."),
+  paste(scope_line, "Part 1 analysis of", fmt_n(nrow(taxi)), "trips, equal per month."),
   "",
   "## Airport vs non-airport tipping",
   "",
@@ -1120,7 +1402,13 @@ kb <- c(
   paste0("- From the shortest to the longest trips, the mean tip ", if (dist_more_dollars) "rises" else "falls",
          " and the tip rate ", if (dist_lower_rate) "falls." else "rises."),
   "")
-if (run_yj) kb <- c(kb,
+# ---- Yongjoon (YJ)
+if (run_yj) kb_yj <- c(
+  "# NYC Yellow Taxi tips, 2024: Yongjoon's findings (YJ)",
+  "",
+  paste(scope_line, "YJ analysis of", fmt_n(nrow(yj_train_all) + nrow(yj_valid_all)),
+        "trips in its train and validation partitions, weighted to monthly volume."),
+  "",
   "## Fare level and tipping (YJ, weighted)",
   "",
   paste0("- Pre-tip fare ", yj_fare$fare_band, ": mean tip ", usd(yj_fare$mean_tip),
@@ -1133,7 +1421,7 @@ if (run_yj) kb <- c(kb,
          sprintf("%.1f%%", yj_time$zero_tip_pct), ", mean tip ", usd(yj_time$mean_tip), "."),
   "- A recorded zero does not rule out a cash tip.",
   "")
-kb <- c(kb,
+kb_dave <- c(kb_dave,
   "## Part 1 prediction model",
   "",
   "- Scope: non-airport pickups only. Airport trips are excluded. Training tips capped at $25; predictions below zero set to zero.",
@@ -1149,7 +1437,7 @@ kb <- c(kb,
          fmt_n(sum(flagged)), " influential trips moves test RMSE from ",
          round(cooks_tbl$test_rmse_all, 3), " to ", round(cooks_tbl$test_rmse_without_flagged, 3), "."),
   "")
-if (run_yj) kb <- c(kb,
+if (run_yj) kb_yj <- c(kb_yj,
   "## YJ prediction model",
   "",
   paste0("- Scope: trips with a pre-tip fare of $20 or less (", round(yj_coverage$weighted_share_pct[1]),
@@ -1159,25 +1447,66 @@ if (run_yj) kb <- c(kb,
          ". Repeated 5-fold CV RMSE ", round(mean(yj_cv$RMSE), 3), "."),
   "- The $20 scope was chosen during exploration and no independent holdout exists yet.",
   "")
-kb <- c(kb,
-  "## Comparing the two models",
+if (run_bronson) {
+  or_of <- function(term) br_or$odds_ratio[br_or$term == term]
+  kb_bronson <- c(
+  "# NYC Yellow Taxi tips, 2024: Bronson's findings",
   "",
-  "- Do not compare Part 1's and YJ's RMSE. They cover different trips (YJ only fares of $20 or less) and different splits.")
-writeLines(kb, kb_file)
-log_line("kb", "wrote ", kb_file, " (", length(kb), " lines)")
+  paste(scope_line, "Bronson's zero-tip model: trained on January-September, tested on every",
+        "November-December card trip."),
+  "",
+  "## Bronson zero-tip model",
+  "",
+  "- Question: does a credit card trip record a tip of $0? Logistic regression, not tip dollars.",
+  "- Inputs: trip distance, fare, passenger count, duration, airport trip (EWR, JFK or LaGuardia at pickup or dropoff), hour and weekday as sine and cosine.",
+  paste0("- Split by month: trained on ", fmt_n(BR_TRAIN_N), " January-September trips; threshold chosen on October (",
+         br_t, "); tested on all ", fmt_n(br_test$trips), " November-December trips."),
+  paste0("- Test: ROC AUC ", round(br_test$ROC_AUC, 3), ", PR AUC ", round(br_test$PR_AUC, 3), " (",
+         round(br_test$PR_AUC_lift, 1), " times the ", pct(br_test$zero_tip_rate), " share of $0 tips), precision ",
+         pct(br_test_cls$precision), ", recall ", pct(br_test_cls$recall), ", calibration error ",
+         sprintf("%.2f", 100 * br_test$ECE), " percentage points."),
+  paste0("- Accuracy ", pct(br_test_cls$accuracy), " is below the ", pct(br_test_cls$baseline_accuracy),
+         " of always predicting a tip, because $0 tips are rare."),
+  paste0("- Airport trips have ", round(or_of("airport_trip"), 2), " times the odds of a $0 tip of other trips."),
+  paste0("- By pickup hour, the odds of a $0 tip peak around ", sprintf("%02d:00", round(br_peak_hour) %% 24),
+         " and are lowest 12 hours later (", round(br_hour_or, 2), " times the odds at the peak vs the low)."),
+  paste0("- His original full-data run: test ROC AUC 0.625, PR AUC 0.146. This refit drops the month terms and uses a training sample."),
+  "- A recorded $0 may still hide a cash tip. Odds ratios are associations, not causes.",
+  "")
+}
+kb_dave <- c(kb_dave,
+  "## Comparing the models",
+  "",
+  "- Do not compare Part 1's and YJ's RMSE. They cover different trips (YJ only fares of $20 or less) and different splits.",
+  "- Bronson's model predicts whether a tip is $0, so it has no RMSE. It is scored with ROC AUC, precision and recall instead.")
+
+# write each analysis's file; delete the file of an analysis this run skipped
+kb_out <- list(dave = kb_dave, yongjoon = if (run_yj) kb_yj, bronson = if (run_bronson) kb_bronson)
+for (k in names(kb_files)) {
+  if (is.null(kb_out[[k]])) {
+    if (file.exists(kb_files[[k]])) { unlink(kb_files[[k]]); log_line("kb", "removed stale ", kb_files[[k]]) }
+  } else {
+    writeLines(kb_out[[k]], kb_files[[k]])
+    log_line("kb", "wrote ", kb_files[[k]], " (", length(kb_out[[k]]), " lines)")
+  }
+}
+# the single file earlier versions wrote; build_store.r no longer reads it
+old_kb <- file.path(output_dir, "taxi_insights_kb.md")
+if (file.exists(old_kb)) { unlink(old_kb); log_line("kb", "removed old ", old_kb) }
 ```
 
 ```{r step10-status}
-kb_written <- file.exists(kb_file)
+kb_written <- file.exists(kb_files[["dave"]])
 set_status("10. Knowledge base", "Part 2", if (kb_written) "Done" else "Partial",
-           "knowledge-base file written; build_store.r makes the store")
+           paste0("written: ", paste(basename(kb_files[file.exists(kb_files)]), collapse = ", "),
+                  "; build_store.r makes the store"))
 ```
 
-**Hand-off to the chat app.** This file stops at `taxi_insights_kb.md`. Two separate scripts
+**Hand-off to the chat app.** This file stops at the three insight files. Two separate scripts
 take it from there, each run from a terminal in the folder that holds `pipeline_output`:
 
 ```
-Rscript build_store.r                       # knowledge-base file -> store, plus a retrieval check
+Rscript build_store.r                       # insight files -> one store, plus a retrieval check
 Rscript -e 'shiny::runApp("chat_app.r")'    # serves the chat from the store
 ```
 
@@ -1190,6 +1519,7 @@ Outside this file. Status as of the spec:
 | Part 1 report | Done; this file reproduces it |
 | Part 2 deck | Open: January 2024, older numbers. Rebuild from Step 9 and the knowledge-base file |
 | YJ deck | Done, with the Step 9 caveats |
+| Bronson deck | Done; quotes his archived full-data numbers (test ROC AUC 0.625), not this refit |
 | Video (8 min) | Not done |
 
 ```{r step11-status}
@@ -1214,10 +1544,12 @@ knitr::kable(status_log, caption = "Status found by this run")
 open_items <- data.frame(
   item = c("12 months downloaded; Part 1 and YJ samples built this run (Steps 1, 3)",
            "YJ independent holdout before quoting its RMSE as final (Step 8)",
+           "Bronson zero-tip model refit and scored on Oct-Dec (Step 8)",
            "Knowledge-base file written for the chat app (Step 10)",
            "January deck replaced with an updated presentation (Step 11)",
            "Repository cleanup and commit (Step 12)"),
-  resolved = c(run_yj && exists("yj_train_all"), FALSE, kb_written, FALSE, FALSE))
+  resolved = c(run_yj && exists("yj_train_all"), FALSE, run_bronson && exists("br_perf"),
+               kb_written, FALSE, FALSE))
 knitr::kable(open_items)
 ```
 
