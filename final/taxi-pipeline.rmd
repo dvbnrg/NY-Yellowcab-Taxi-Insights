@@ -1204,35 +1204,65 @@ saw. His fit used all 21.7 million training trips with `biglm`; a 200,000-trip s
 nearly the same coefficients for 10 terms and fits in 1 GB.
 
 ```{r step8-bronson-fit, eval = run_bronson}
-# training sample: drawn in SQL, so only these trips reach R
-br_train <- DBI::dbGetQuery(con, sprintf(
-  "SELECT * FROM (SELECT * FROM br_trips WHERE pickup_month <= 9)
-   USING SAMPLE reservoir(%d ROWS) REPEATABLE (%d)", as.integer(BR_TRAIN_N), BR_SEED))
-log_line("bronson", fmt_n(nrow(br_train)), " training trips loaded (R memory ", mem_mb(), " MB)")
-
 BR_TERMS <- c("trip_distance", "fare_amount", "passenger_count", "trip_duration", "airport_trip",
               "hour_sin", "hour_cos", "day_sin", "day_cos")
-br_formula <- reformulate(BR_TERMS, response = "zero_tip")
-br_fit <- glm(br_formula, family = binomial, data = br_train, model = FALSE, y = FALSE)
-br_coef <- coef(br_fit)
+# training sample: drawn in SQL, only the model's columns, so only these values reach R
+br_train <- DBI::dbGetQuery(con, sprintf(
+  "SELECT zero_tip, %s FROM (SELECT * FROM br_trips WHERE pickup_month <= 9)
+   USING SAMPLE reservoir(%d ROWS) REPEATABLE (%d)",
+  paste(BR_TERMS, collapse = ", "), as.integer(BR_TRAIN_N), BR_SEED))
+log_line("bronson", fmt_n(nrow(br_train)), " training trips loaded (R memory ", mem_mb(), " MB)")
+
+# Memory-lean logistic regression. glm() keeps the model frame, design matrix, QR, weights,
+# working residuals and fitted values (many copies of the data), which ran a 1 GB machine out
+# of memory. This keeps one design matrix and runs the same iteratively reweighted least
+# squares, with glm()'s starting values and convergence rule, so the estimates match glm().
+lean_logit <- function(X, y, maxit = 25, epsilon = 1e-8) {
+  eta <- qlogis((y + 0.5) / 2)   # glm()'s binomial starting values
+  dev_old <- Inf
+  for (it in seq_len(maxit)) {
+    mu <- plogis(eta)
+    w  <- pmax(mu * (1 - mu), 1e-10)
+    z  <- eta + (y - mu) / w
+    XtWX <- crossprod(X, X * w)
+    b    <- solve(XtWX, crossprod(X, w * z))
+    eta  <- drop(X %*% b)
+    mu   <- pmin(pmax(plogis(eta), 1e-15), 1 - 1e-15)
+    dev  <- -2 * sum(y * log(mu) + (1 - y) * log(1 - mu))
+    if (abs(dev - dev_old) / (abs(dev) + 0.1) < epsilon) break
+    dev_old <- dev
+  }
+  w <- pmax(mu * (1 - mu), 1e-10)
+  list(coefficients = setNames(drop(b), colnames(X)), vcov = solve(crossprod(X, X * w)),
+       converged = it < maxit, iterations = it,
+       # glm() warns the same way when some trips get a probability of almost exactly 0 or 1
+       extreme = sum(mu < 1e-8 | mu > 1 - 1e-8))
+}
+br_X <- model.matrix(reformulate(BR_TERMS), br_train)
+br_fit <- lean_logit(br_X, br_train$zero_tip)
+rm(br_X, br_train); gc()
+if (!br_fit$converged) warning("Bronson: logistic fit did not converge in 25 iterations")
+if (br_fit$extreme > 0) log_line("bronson", br_fit$extreme, " training trips have a fitted probability of almost 0 or 1")
+br_coef <- br_fit$coefficients
 # the SQL scoring below needs every coefficient; NA means two inputs carry the same information
 if (anyNA(br_coef)) stop("Bronson: coefficient not estimable: ", paste(names(br_coef)[is.na(br_coef)], collapse = ", "))
 
-# odds ratios with 95% Wald intervals
-br_ci <- confint.default(br_fit)
+# odds ratios with 95% Wald intervals (as confint.default() and summary() give for a glm)
+br_se <- sqrt(diag(br_fit$vcov))
 br_or <- data.frame(term = names(br_coef), coefficient = br_coef, odds_ratio = exp(br_coef),
-                    or_low = exp(br_ci[, 1]), or_high = exp(br_ci[, 2]),
-                    p_value = summary(br_fit)$coefficients[, 4], row.names = NULL)
+                    or_low = exp(br_coef - qnorm(0.975) * br_se), or_high = exp(br_coef + qnorm(0.975) * br_se),
+                    p_value = 2 * pnorm(-abs(br_coef / br_se)), row.names = NULL)
 knitr::kable(br_or, digits = 4, caption = "Bronson: odds of a $0 tip (odds ratio > 1 = more likely)")
 
 # the hour terms together: odds of a $0 tip peak at one hour and bottom out 12 hours later
 br_peak_hour <- unname((atan2(br_coef["hour_sin"], br_coef["hour_cos"]) * 24 / (2 * pi)) %% 24)
 br_hour_or   <- unname(exp(2 * sqrt(br_coef["hour_sin"]^2 + br_coef["hour_cos"]^2)))
 
-br_vif <- car::vif(br_fit)
+# VIF from the coefficient correlations, as car::vif() computes it for a glm with one-df terms
+br_vif <- diag(solve(cov2cor(br_fit$vcov[-1, -1])))
 knitr::kable(data.frame(term = names(br_vif), VIF = br_vif, row.names = NULL), digits = 2,
              caption = "Bronson: variance inflation factors (above 5 would be a concern)")
-rm(br_fit, br_train); gc()
+rm(br_fit); gc()
 log_line("bronson", "fitted (R memory ", mem_mb(), " MB)")
 ```
 
