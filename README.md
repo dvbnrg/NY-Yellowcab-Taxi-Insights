@@ -11,13 +11,13 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | Piece | Location | Status |
 |-------|----------|--------|
 | End-to-end pipeline (data, models, knowledge base) | [`final/taxi-pipeline.rmd`](final/taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `final/pipeline_output/`. |
-| App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. The retrieval store matches the current knowledge-base file. |
+| App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
 | Dave's report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | Yongjoon's analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
-| Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline | Done in his archive. Pipeline refit not yet run on real data. |
+| Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline (`run_bronson`) | Done in his archive. Pipeline refit not yet run on real data; `taxi_insights_bronson.md` holds his archived numbers until then. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
 | Presentation | [`final/DS6306_Final_Presentation_6min.pptx`](final/DS6306_Final_Presentation_6min.pptx) | Done. 10 slides covering Dave, Yongjoon and Bronson, with timed speaker notes (about 5 minutes). Numbers match the pipeline run. `final/DS6306_Combined_Final_Presentation.pptx` is a longer 8-minute version without Bronson's model, using each analyst's original figures. |
-| Video | not in repo | Not done. 8 minutes, both members present. |
+| Video | not in repo | Not done. 6 minutes. |
 
 ## Repository Layout
 
@@ -64,11 +64,13 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 
 **Bronson model** (does a card trip record a $0 tip? trained Jan-Sep, tested on Nov-Dec)
 - His archived full-data run: test ROC AUC 0.625, PR AUC 0.146 (2.5 times the 5.7% share of $0 tips), precision 26%, recall 18% at threshold 0.10.
-- The odds of a $0 tip peak around 6 AM (2.1 times the low point 12 hours later). Airport trips have 0.23 times the odds of other trips.
-- A $0 tip is hard to predict: accuracy (92.4%) is below the 94.3% of always predicting a tip.
+- Accuracy 92.4% is below the 94.3% of always predicting a tip, because $0 tips are rare. AUC and precision are the useful measures.
+- Airport trips (EWR, JFK or LaGuardia, pickup or dropoff) have 0.23 times the odds of a $0 tip.
+- By pickup hour, the odds of a $0 tip peak around 06:00 and are lowest 12 hours later (2.11 times higher at the peak).
 - The pipeline refits it on a 200,000-trip Jan-Sep sample without the month terms and scores every Oct-Dec trip in DuckDB (`run_bronson: true`, engine `duckdb`). Its numbers will be close to, not equal to, his.
+- A recorded $0 may still hide a cash tip, and odds ratios are associations, not causes.
 
-**Do not compare the two models' RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
+**Do not compare Dave's and Yongjoon's RMSE.** They cover different trips and different splits. Bronson's model is a classifier and has no RMSE.
 
 ## Running the Pipeline
 
@@ -83,6 +85,7 @@ Rscript -e 'rmarkdown::render("taxi-pipeline.rmd")'
 - Writes the knitted HTML next to the `.rmd`, and a run log plus one insight file per analysis to `pipeline_output/`: `taxi_insights_dave.md` (always), `taxi_insights_yongjoon.md` (`run_yj`) and `taxi_insights_bronson.md` (`run_bronson`). A skipped analysis's file is deleted so the store never picks up stale numbers.
 - Needs no API keys. Packages: `DBI`, `duckdb` (default engine), `dplyr`, `lubridate`, `ggplot2`, `knitr`, `rmarkdown`, `lmtest`, `sandwich`, `car`, `vctrs`. Set `engine: "arrow"` to use `arrow` instead.
 - For a quick check, set `test_months: 1` or `sample_scale: 0.5` in the YAML params.
+- **Low-memory machines (about 1 GB):** knit with `Rscript` as above rather than in RStudio, and set `sample_scale: 0.5`. The models use memory-lean fits that give the same estimates as `lm()`, `step()` and `glm()`, and each step frees its data once done. `pipeline_output/pipeline_log.txt` records R memory at each step; if a run stops, its last lines show where.
 
 ## Running the App
 
@@ -93,8 +96,8 @@ The app has five pages:
 | Chat (home) | Ask questions about the findings. Answers come only from the retrieval store. |
 | Insights | Airport, distance, fare-level and time-of-day charts, plus headline numbers. |
 | Tip estimator | Enter a pre-tip fare (up to $20) and get Yongjoon's predicted tip, tip rate and total. |
-| Models | Dave's and Yongjoon's accuracy against the course targets, and their scope. |
-| Sources | The knowledge-base file every number comes from, with a download button. |
+| Models | Dave's and Yongjoon's accuracy against the course targets, their scope, and a Bronson zero-tip card (AUC, PR AUC) when his file is present. |
+| Sources | The insight files every number comes from, with a download button. |
 
 Every number on the pages is read from the insight files in `pipeline_output/`. The Models page shows a Bronson card when his file is present. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
 
@@ -114,7 +117,7 @@ Rscript -e 'shiny::runApp("chat_app.r")'
 
 - `build_store.r` reads all three insight files (Dave's is required, Yongjoon's and Bronson's are used when present) into one store, tags each chunk with its analysis, embeds them with `gemini-embedding-001`, and runs a retrieval check (4 questions, plus one per optional file). It skips the build if the store already matches the exact set of files.
 - Rebuild the store after any new pipeline run. The pages update at once, but the chat answers only from the store, so it lags until you rebuild. The app logs a warning at start-up when the two don't match.
-- The app stops with a clear message if the knowledge-base file is missing a section it needs, for example after a run with `run_yj: false`.
+- The app stops with a clear message if the insight files are missing a section it needs, for example after a run with `run_yj: false`.
 
 Optional settings (environment variables):
 
@@ -127,7 +130,7 @@ Optional settings (environment variables):
 
 1. Add answer-quality evaluation to the RAG check, such as groundedness, alongside retrieval hit rate. The brief requires two or more metrics.
 2. Get Yongjoon's independent holdout before quoting its RMSE as final.
-3. Record the 8-minute video.
+3. Record the 6-minute video.
 
 ## Known Issues
 
