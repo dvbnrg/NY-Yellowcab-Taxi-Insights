@@ -7,7 +7,7 @@
 # the chat always show the same run.
 # The app only reads the store and the file; it never builds or changes them.
 #
-# Run from a terminal, inside final/:
+# Run from a terminal, in the repository root:
 #   Rscript -e 'shiny::runApp("chat_app.r")'
 #
 # Settings (environment variables):

@@ -6,40 +6,37 @@ SMU MS DS 6306 Final Project: Predicting NYC Yellow Taxi Tips (2024)
 
 The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Project.md).
 
-Here is a Link to the recording: https://drive.google.com/file/d/1Xn3xPaOc2_rKDbDFOywKwU_AXFzV3EvX/view?usp=drive_link
+**Recording:** [project video on Google Drive](https://drive.google.com/file/d/1Xn3xPaOc2_rKDbDFOywKwU_AXFzV3EvX/view?usp=drive_link)
 
 ## Status
 
 | Piece | Location | Status |
 |-------|----------|--------|
-| End-to-end pipeline (data, models, knowledge base) | [`final/taxi-pipeline.rmd`](final/taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `final/pipeline_output/`. |
-| App: chat (RAG + Gemini) and dashboard | `final/build_store.r`, `final/chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
+| End-to-end pipeline (data, models, knowledge base) | [`taxi-pipeline.rmd`](taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `pipeline_output/`. |
+| App: chat (RAG + Gemini) and dashboard | `build_store.r`, `chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
 | Dave's report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | Yongjoon's analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
 | Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline (`run_bronson`) | Done in his archive. Pipeline refit not yet run on real data; `taxi_insights_bronson.md` holds his archived numbers until then. |
 | RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
-| Presentation | [`final/DS6306_Final_Presentation_6min.pptx`](final/DS6306_Final_Presentation_6min.pptx) | Done. 10 slides covering Dave, Yongjoon and Bronson, with timed speaker notes (about 5 minutes). Numbers match the pipeline run. `final/DS6306_Combined_Final_Presentation.pptx` is a longer 8-minute version without Bronson's model, using each analyst's original figures. |
-| Video | not in repo | Not done. 6 minutes. |
+| Presentation | [`DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf`](DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf) | Done. Covers Dave, Yongjoon and Bronson. The editable `.pptx` is in `old ideas/Bronson/`. |
+| Video | [Google Drive](https://drive.google.com/file/d/1Xn3xPaOc2_rKDbDFOywKwU_AXFzV3EvX/view?usp=drive_link) | Done. |
 
 ## Repository Layout
 
 ```
-final/                          Current work: one pipeline, one chat app
-  taxi-pipeline.rmd             Download, clean, sample, model, write knowledge base (the reference)
-  build_store.r                 Knowledge base -> retrieval store (calls Gemini embeddings)
-  chat_app.r                    Shiny app: chat over the store (calls Gemini) + dashboard pages
-  pipeline_output/              Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store
-  DS6306_Final_Presentation_6min.pptx   Final deck: all three analyses, under 6 minutes
-  DS6306_Combined_Final_Presentation.pptx  Longer 8-minute deck (Dave and Yongjoon only)
-  end_to_end_pipeline.md        Older step-by-step status doc (see Known Issues)
+taxi-pipeline.rmd               Download, clean, sample, model, write insight files (the reference)
+build_store.r                   Insight files -> retrieval store (calls Gemini embeddings)
+chat_app.r                      Shiny app: chat over the store (calls Gemini) + dashboard pages
+pipeline_output/                Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store
+DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf   Final deck: all three analyses
+end_to_end_pipeline.md          Older step-by-step status doc (see Known Issues)
+DS_6306_Final_TAXI_Project.md   Assignment brief
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
   Dave/Part 2 RAG and Chat/     Earlier chat app, store builders, and January-only deck
   Dave/old/                     Early working scripts (stage 0 to 9)
   YJ/                           Yongjoon's EDA and regression scripts, deck, and original Shiny dashboard
   Bronson/                      Bronson's zero-tip logistic regression: script, archived results, decks
-Insights_and_Diagnostics.md     Merged insights and model diagnostics (pipeline run, plus earlier R run for diagnostics)
-DS_6306_Final_TAXI_Project.md   Assignment brief
 ```
 
 ## Results
@@ -76,10 +73,9 @@ Figures are from the last full pipeline run (all 12 months of 2024, credit card 
 
 ## Running the Pipeline
 
-From the `final/` folder:
+From the repository root:
 
 ```bash
-cd final
 Rscript -e 'rmarkdown::render("taxi-pipeline.rmd")'
 ```
 
@@ -109,10 +105,9 @@ Every number on the pages is read from the insight files in `pipeline_output/`. 
    ```
    `GOOGLE_API_KEY` is accepted as a fallback.
 2. Install packages: `shiny`, `bslib`, `shinychat` (a recent version, for the extra pages), `ellmer`, `ragnar`, `ggplot2`, `DBI`, `duckdb`, `S7`, `dplyr`, `stringr`, `tibble`.
-3. Build the store and start the app, from `final/`:
+3. Build the store and start the app, from the repository root:
 
 ```bash
-cd final
 Rscript build_store.r
 Rscript -e 'shiny::runApp("chat_app.r")'
 ```
@@ -132,14 +127,14 @@ Optional settings (environment variables):
 
 1. Add answer-quality evaluation to the RAG check, such as groundedness, alongside retrieval hit rate. The brief requires two or more metrics.
 2. Get Yongjoon's independent holdout before quoting its RMSE as final.
-3. Record the 6-minute video.
+3. Knit the pipeline on real data with Bronson's workstream on, so `taxi_insights_bronson.md` holds the refit instead of his archived numbers.
 
 ## Known Issues
 
-- **Older docs point to old paths.** `final/end_to_end_pipeline.md` refers to `combined/` and `Part 1 EDA and Modeling/`. Its status claims predate the current run.
-- **Unused store file.** `final/pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
-- **Stale root files.** `project.Rproj` is a duplicate of a copy under `old ideas/`. `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
-- **Old decks in `old ideas/`.** They cover January 2024 or earlier numbers. Use the decks in `final/`.
+- **Older docs point to old paths.** `end_to_end_pipeline.md` refers to `final/`, `combined/` and `Part 1 EDA and Modeling/`, and `old ideas/Dave/Part 2 RAG and Chat/Insights_and_Diagnostics.md` to a single knowledge-base file. Their status claims predate the current run.
+- **Unused store file.** `pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
+- **Stale root file.** `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
+- **Old decks in `old ideas/`.** They cover January 2024 or earlier numbers. Use the final PDF in the repository root.
 - **Untracked local config.** `.claude/` is not committed.
 
 ## Data
