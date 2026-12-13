@@ -6,6 +6,8 @@ SMU MS DS 6306 Final Project: Predicting NYC Yellow Taxi Tips (2024)
 
 The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Project.md).
 
+Here is a Link to the recording: https://drive.google.com/file/d/1Xn3xPaOc2_rKDbDFOywKwU_AXFzV3EvX/view?usp=drive_link
+
 ## Status
 
 | Piece | Location | Status |
