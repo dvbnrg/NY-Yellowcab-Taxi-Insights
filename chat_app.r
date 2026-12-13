@@ -25,6 +25,17 @@ if (length(missing_pkgs))
 suppressPackageStartupMessages({
   library(shiny); library(bslib); library(shinychat); library(ellmer); library(ragnar); library(ggplot2)
 })
+# Run from the folder this script lives in, whatever R's working directory was (Rscript from
+# another folder, RStudio's Source button, or shiny::runApp), so rag_config.r and the default
+# pipeline_output/ paths are always found.
+local({
+  f <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+  if (!length(f)) f <- tryCatch(sys.frame(1)$ofile, error = function(e) NULL)
+  if (length(f) && file.exists(f[1])) setwd(dirname(normalizePath(f[1])))
+})
+if (!file.exists("rag_config.r"))
+  stop("rag_config.r not found in ", getwd(), ". Pull the latest code (git pull) and run this ",
+       "script from the repository root.", call. = FALSE)
 source("rag_config.r")   # system prompt, retrieval settings, rag_chat()
 
 if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
