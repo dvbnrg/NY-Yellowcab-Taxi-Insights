@@ -2,6 +2,8 @@
 
 SMU MS DS 6306 Final Project: Predicting NYC Yellow Taxi Tips (2024)
 
+By Dave Banerjee, Yongjoon Cho, Bronson Pada
+
 **Question:** can we predict how much a rider tips, and what drives tipping in NYC Yellow Taxis?
 
 The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Project.md).
