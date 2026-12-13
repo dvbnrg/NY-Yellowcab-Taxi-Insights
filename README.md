@@ -13,11 +13,11 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 | Piece | Location | Status |
 |-------|----------|--------|
 | End-to-end pipeline (data, models, knowledge base) | [`taxi-pipeline.rmd`](taxi-pipeline.rmd) | Done. One self-contained file. Last run output is in `pipeline_output/`. |
-| App: chat (RAG + Gemini) and dashboard | `build_store.r`, `chat_app.r` | Runs. Chat on the home page; Insights, Tip estimator, Models and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
+| App: chat (RAG + Gemini) and dashboard | `build_store.r`, `chat_app.r`, `rag_config.r` | Runs. Chat on the home page; Insights, Tip estimator, Models, Evaluation and Sources pages beside it. Reads all three insight files (Dave, Yongjoon, Bronson). |
 | Dave's report (EDA and modeling) | `old ideas/Dave/Part 1 EDA and Modeling/taxi-tips.rmd` | Done. Its headline figures differ slightly from the pipeline (see [Results](#results)). |
 | Yongjoon's analysis (alternative model) | `old ideas/YJ/` | Done, but no independent holdout yet. |
 | Bronson zero-tip model (logistic regression) | `old ideas/Bronson/`; refit in the pipeline (`run_bronson`) | Done in his archive. Pipeline refit not yet run on real data; `taxi_insights_bronson.md` holds his archived numbers until then. |
-| RAG evaluation | Retrieval check in `build_store.r` | Partial. Checks 4 questions; no answer-quality metric yet. |
+| RAG evaluation | `eval_rag.r`; results on the app's Evaluation page | Done in code: 14 test questions, retrieval hit rate and MRR, answer accuracy, groundedness, out-of-scope refusals, latency. Not yet run against Gemini; run it once to fill the page. |
 | Presentation | [`DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf`](DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf) | Done. Covers Dave, Yongjoon and Bronson. The editable `.pptx` is in `old ideas/Bronson/`. |
 | Video | [Google Drive](https://drive.google.com/file/d/1Xn3xPaOc2_rKDbDFOywKwU_AXFzV3EvX/view?usp=drive_link) | Done. |
 
@@ -27,9 +27,10 @@ The assignment brief is [`DS_6306_Final_TAXI_Project.md`](DS_6306_Final_TAXI_Pro
 taxi-pipeline.rmd               Download, clean, sample, model, write insight files (the reference)
 build_store.r                   Insight files -> retrieval store (calls Gemini embeddings)
 chat_app.r                      Shiny app: chat over the store (calls Gemini) + dashboard pages
-pipeline_output/                Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store
+rag_config.r                    The chat's prompt and retrieval settings, shared by the app and the evaluation
+eval_rag.r                      Scores the chat's RAG on test questions -> pipeline_output/rag_eval.csv
+pipeline_output/                Last run: log, insight files (taxi_insights_dave/_yongjoon/_bronson.md), retrieval store, RAG evaluation
 DS6306_Final_Presentation_With_Bronson_Logistic_Model.pdf   Final deck: all three analyses
-end_to_end_pipeline.md          Older step-by-step status doc (see Known Issues)
 DS_6306_Final_TAXI_Project.md   Assignment brief
 old ideas/
   Dave/Part 1 EDA and Modeling/ Earlier EDA and model report (taxi-tips.rmd / .html)
@@ -87,7 +88,7 @@ Rscript -e 'rmarkdown::render("taxi-pipeline.rmd")'
 
 ## Running the App
 
-The app has five pages:
+The app has six pages:
 
 | Page | What it shows |
 |------|---------------|
@@ -95,6 +96,7 @@ The app has five pages:
 | Insights | Airport, distance, fare-level and time-of-day charts, plus headline numbers. |
 | Tip estimator | Enter a pre-tip fare (up to $20) and get Yongjoon's predicted tip, tip rate and total. |
 | Models | Dave's and Yongjoon's accuracy against the course targets, their scope, and a Bronson zero-tip card (AUC, PR AUC) when his file is present. |
+| Evaluation | RAG scores from the last `eval_rag.r` run: six metrics, how each is measured, and every test question with its answer. |
 | Sources | The insight files every number comes from, with a download button. |
 
 Every number on the pages is read from the insight files in `pipeline_output/`. The Models page shows a Bronson card when his file is present. Nothing is typed into the app, so a new pipeline run updates the pages automatically.
@@ -105,33 +107,48 @@ Every number on the pages is read from the insight files in `pipeline_output/`. 
    ```
    `GOOGLE_API_KEY` is accepted as a fallback.
 2. Install packages: `shiny`, `bslib`, `shinychat` (a recent version, for the extra pages), `ellmer`, `ragnar`, `ggplot2`, `DBI`, `duckdb`, `S7`, `dplyr`, `stringr`, `tibble`.
-3. Build the store and start the app, from the repository root:
+3. Build the store, score it, and start the app, from the repository root:
 
 ```bash
 Rscript build_store.r
+Rscript eval_rag.r                       # optional: fills the Evaluation page
 Rscript -e 'shiny::runApp("chat_app.r")'
 ```
 
 - `build_store.r` reads all three insight files (Dave's is required, Yongjoon's and Bronson's are used when present) into one store, tags each chunk with its analysis, embeds them with `gemini-embedding-001`, and runs a retrieval check (4 questions, plus one per optional file). It skips the build if the store already matches the exact set of files.
 - Rebuild the store after any new pipeline run. The pages update at once, but the chat answers only from the store, so it lags until you rebuild. The app logs a warning at start-up when the two don't match.
+- `eval_rag.r` asks the chat 14 test questions (fewer if an insight file is missing) with the same prompt, store and retrieval tool as the app, and writes `pipeline_output/rag_eval.csv`. The expected answers are read from the insight files at run time, so the test never goes stale. A run takes a few minutes and about 30 Gemini calls; it pauses between questions to stay under rate limits. Re-run it after each `build_store.r`; the Evaluation page warns when its results come from an older store.
+
+| Metric | How it is measured |
+|--------|--------------------|
+| Retrieval hit rate @4 | Share of in-scope questions where a chunk holding the expected fact is among the chunks the chat's retrieval returns. |
+| MRR @4 | Mean of 1 / rank of the first chunk holding the expected fact, in vector-similarity order (0 if not in the top 4). |
+| Answer accuracy | Share of in-scope answers that state the expected figure (or, for the model-comparison question, decline to compare). |
+| Groundedness | Share of answers where every number quoted also appears in the insight files or the question. Catches invented or computed figures. |
+| Out-of-scope refusals | Share of questions the files cannot answer (2019 tips, Uber) where the chat says so instead of guessing. |
+| Median latency | Middle time from question to full answer, retrieval included. |
+
+- Answer accuracy and refusals use text matching, not a model judge, so they are cheap and repeatable but can miss an answer that is right in unusual wording. Check the answers on the Evaluation page.
 - The app stops with a clear message if the insight files are missing a section it needs, for example after a run with `run_yj: false`.
 
 Optional settings (environment variables):
 
 | Variable | Default | Used by |
 |----------|---------|---------|
-| `TAXI_KB_DIR` | `pipeline_output` | `build_store.r`, `chat_app.r` (folder holding the insight files) |
-| `TAXI_KB_STORE` | `pipeline_output/taxi_insights.ragnar.duckdb` | `build_store.r`, `chat_app.r` |
+| `TAXI_KB_DIR` | `pipeline_output` | `build_store.r`, `chat_app.r`, `eval_rag.r` (folder holding the insight files) |
+| `TAXI_KB_STORE` | `pipeline_output/taxi_insights.ragnar.duckdb` | `build_store.r`, `chat_app.r`, `eval_rag.r` |
+| `TAXI_EVAL_PAUSE` | `4` | `eval_rag.r` (seconds between questions) |
 
 ## Remaining Work
 
-1. Add answer-quality evaluation to the RAG check, such as groundedness, alongside retrieval hit rate. The brief requires two or more metrics.
+1. Run `eval_rag.r` against Gemini and commit `pipeline_output/rag_eval.csv`, so the Evaluation page has results.
 2. Get Yongjoon's independent holdout before quoting its RMSE as final.
 3. Knit the pipeline on real data with Bronson's workstream on, so `taxi_insights_bronson.md` holds the refit instead of his archived numbers.
 
 ## Known Issues
 
-- **Older docs point to old paths.** `end_to_end_pipeline.md` refers to `final/`, `combined/` and `Part 1 EDA and Modeling/`, and `old ideas/Dave/Part 2 RAG and Chat/Insights_and_Diagnostics.md` to a single knowledge-base file. Their status claims predate the current run.
+- **Store is out of date.** The committed `taxi_insights.ragnar.duckdb` was built from the old single knowledge-base file, so the app warns at start-up and the chat may miss Yongjoon's and Bronson's files. Run `Rscript build_store.r` once to rebuild it from the three insight files.
+- **Older docs point to old paths.** `old ideas/Dave/Part 2 RAG and Chat/Insights_and_Diagnostics.md` refers to a single knowledge-base file. Its status claims predate the current run.
 - **Unused store file.** `pipeline_output/nyc_taxi_insights_v2.ragnar.duckdb` (12 KB) is not read by any script. It looks like a leftover.
 - **Stale root file.** `.gitattributes` still names a `taxi_data/` Git LFS file that was removed in the last reorganization.
 - **Old decks in `old ideas/`.** They cover January 2024 or earlier numbers. Use the final PDF in the repository root.

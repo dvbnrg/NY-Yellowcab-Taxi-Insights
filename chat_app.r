@@ -4,8 +4,9 @@
 # (merged from YJ's Shiny dashboard): tipping insights charts, a tip estimator, model results
 # and the knowledge base itself. Every figure on those pages is read from the insight files
 # written by taxi-pipeline.rmd (one per analysis: Dave, Yongjoon, Bronson), so the pages and
-# the chat always show the same run.
-# The app only reads the store and the file; it never builds or changes them.
+# the chat always show the same run. The Evaluation page shows the RAG scores written by
+# eval_rag.r. The chat's prompt and retrieval settings are in rag_config.r (shared with eval_rag.r).
+# The app only reads the store and the files; it never builds or changes them.
 #
 # Run from a terminal, in the repository root:
 #   Rscript -e 'shiny::runApp("chat_app.r")'
@@ -24,6 +25,7 @@ if (length(missing_pkgs))
 suppressPackageStartupMessages({
   library(shiny); library(bslib); library(shinychat); library(ellmer); library(ragnar); library(ggplot2)
 })
+source("rag_config.r")   # system prompt, retrieval settings, rag_chat()
 
 if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
   Sys.setenv(GEMINI_API_KEY = Sys.getenv("GOOGLE_API_KEY"))
@@ -57,7 +59,8 @@ say("knowledge base: ", paste(normalizePath(kb_files), collapse = ", "))
 # build_store.r stamps the store with a fingerprint of the files it was built from
 kb_hash <- paste(basename(kb_files), unname(tools::md5sum(kb_files)), sep = ":", collapse = ";")
 stamp <- paste0(store_path, ".kbhash")
-if (!file.exists(stamp) || !identical(readLines(stamp, warn = FALSE)[1], kb_hash))
+store_stamp <- if (file.exists(stamp)) readLines(stamp, warn = FALSE)[1] else NA_character_
+if (!identical(store_stamp, kb_hash))
   say("WARNING: the store was not built from these insight files. Re-run build_store.r ",
       "so the chat and the dashboard pages show the same numbers.")
 
@@ -194,38 +197,31 @@ models_page <- chat_nav_panel("Models", icon = icon("scale-balanced"), content_w
          markdown(kb_section("Bronson zero-tip model"))),
   card(class = "border-warning", card_body(markdown(kb_section("Comparing the models")))))
 
+# RAG evaluation: results written by eval_rag.r (optional; the page says how to make them)
+eval_path <- rag_eval_file(store_path)
+eval_res <- if (file.exists(eval_path)) read.csv(eval_path, stringsAsFactors = FALSE) else NULL
+eval_page <- chat_nav_panel("Evaluation", icon = icon("clipboard-check"), content_width = "min(1200px, 100%)",
+  if (is.null(eval_res)) card(card_body(markdown(c(
+    "**No evaluation results yet.** From the repository root, run:", "",
+    "    Rscript eval_rag.r", "",
+    "It asks the chat a fixed set of test questions, scores retrieval and answers, and writes",
+    paste0("`", eval_path, "`. Restart the app to see the results here."))))) else tagList(
+    if (!identical(eval_res$store_stamp[1], store_stamp))
+      div(class = "alert alert-warning",
+          "These results were measured on an older store. Re-run eval_rag.r after build_store.r."),
+    do.call(layout_column_wrap, c(list(width = 1/3), with(rag_eval_summary(eval_res),
+      Map(function(m, v) value_box(m, v), metric, value, USE.NAMES = FALSE)))),
+    card(card_header("How each metric is measured"), tableOutput("eval_metrics")),
+    card(card_header(sprintf("Per question (run %s, %d questions)", eval_res$run_at[1], nrow(eval_res))),
+         div(class = "table-responsive", tableOutput("eval_questions")))))
+
 sources_page <- chat_nav_panel("Sources", icon = icon("book"),
   p("Everything in this app comes from these insight files (one per analysis), written by the last pipeline run."),
   downloadButton("download_kb", "Download knowledge base (.md)"),
   hr(), markdown(kb))
 
 # ---- Chat ------------------------------------------------------------------------------------
-# No numbers are written here: every figure must come from the retrieved text, so the app
-# always matches the latest pipeline run.
-system_prompt <- "
-You are an analytical assistant for the 2024 NYC Yellow Taxi credit-card tipping study.
-Always search the knowledge store before answering a question about tipping, the models or
-their diagnostics. Answer in clear, conversational prose or short bullets. Never show raw
-chunk text, scope tags or metadata.
-
-Rules:
-1. Numbers: quote only figures found in the retrieved text. If the store does not cover a
-   question, say so plainly. Do not estimate or invent figures.
-2. Scope: the data covers credit-card trips only, because cash tips are not recorded. A
-   recorded zero tip does not rule out a cash tip.
-3. Part 1 model: it covers non-airport pickups only, with training tips capped at $25. If asked
-   to apply it to JFK or LaGuardia trips, explain that airport trips are excluded.
-4. YJ model: it covers trips with a pre-tip fare of $20 or less, and has no independent
-   holdout yet.
-5. Never compare Part 1's RMSE or MAE with YJ's. They cover different trips and different
-   splits. If asked which model is better, explain this.
-   Bronson's model predicts whether a tip is $0 (a classifier scored by ROC AUC, precision
-   and recall), so it has no RMSE either. Each retrieved chunk names its analysis; say whose
-   finding you are quoting.
-6. Airport and distance questions: report both the dollar tip and the tip rate (tip / fare).
-7. If a search returns nothing new, use what was retrieved earlier in this conversation.
-8. For a tip estimate on a specific fare, point the user to the Tip estimator page.
-"
+# The system prompt and retrieval settings live in rag_config.r, shared with eval_rag.r.
 
 greeting <- chat_greeting(
   "## 2024 NYC Yellow Taxi tipping Q&A
@@ -242,17 +238,11 @@ and model results are on the other pages in the menu.
 ui <- page_chat(
   title = "NYC Yellow Taxi tipping, 2024",
   id = "chat",
-  pages_navbar = list(insights_page, estimator_page, models_page, sources_page),
+  pages_navbar = list(insights_page, estimator_page, models_page, eval_page, sources_page),
   theme = bs_theme(version = 5, preset = "shiny"))
 
 server <- function(input, output, session) {
-  client <- chat_google_gemini(system_prompt = system_prompt)
-  ragnar_register_tool_retrieve(
-    chat = client, store = store, top_k = 4,
-    store_description = paste(
-      "Findings from the 2024 NYC Yellow Taxi tipping pipeline: airport, distance, fare and",
-      "time-of-day tipping; Part 1 and YJ prediction models, accuracy and diagnostics."))
-  chat_server(id = "chat", client = client, greeting = greeting)
+  chat_server(id = "chat", client = rag_chat(store), greeting = greeting)
 
   # Insights charts
   output$airport_chart  <- renderPlot(tip_and_rate_plot(airport, NULL), res = 100)
@@ -291,6 +281,22 @@ server <- function(input, output, session) {
       scale_y_continuous(labels = function(v) paste0("$", v), expand = expansion(mult = c(0, 0.05))) +
       labs(x = "Pre-tip fare", y = "Predicted tip") + plot_theme
   }, res = 100)
+
+  # RAG evaluation tables
+  if (!is.null(eval_res)) {
+    output$eval_metrics <- renderTable(setNames(rag_eval_summary(eval_res)[, c("metric", "meaning")],
+                                                c("Metric", "How it is measured")))
+    output$eval_questions <- renderTable({
+      yn <- function(x) ifelse(is.na(x), "", ifelse(x, "Yes", "No"))
+      short <- function(x) ifelse(nchar(x) > 220, paste0(substr(x, 1, 220), "..."), x)
+      data.frame(Question = eval_res$question, Type = eval_res$type,
+                 Expected = ifelse(is.na(eval_res$expected), "(should decline)", eval_res$expected),
+                 Retrieved = yn(eval_res$hit_at_k), `Vector rank` = ifelse(is.na(eval_res$vss_rank), "", eval_res$vss_rank),
+                 Correct = yn(eval_res$correct), Grounded = yn(eval_res$grounded),
+                 `Unsupported numbers` = ifelse(is.na(eval_res$unsupported_numbers), "", eval_res$unsupported_numbers),
+                 Seconds = eval_res$seconds, Answer = short(eval_res$answer), check.names = FALSE)
+    }, striped = TRUE, spacing = "s")
+  }
 
   output$download_kb <- downloadHandler(filename = "taxi_insights_all.md",
                                         content = function(file) writeLines(kb, file))
