@@ -29,6 +29,17 @@ missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)
 if (length(missing_pkgs))
   stop("Install these packages first: ", paste(missing_pkgs, collapse = ", "), call. = FALSE)
 suppressPackageStartupMessages({ library(ellmer); library(ragnar) })
+# Run from the folder this script lives in, whatever R's working directory was (Rscript from
+# another folder, RStudio's Source button, or shiny::runApp), so rag_config.r and the default
+# pipeline_output/ paths are always found.
+local({
+  f <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+  if (!length(f)) f <- tryCatch(sys.frame(1)$ofile, error = function(e) NULL)
+  if (length(f) && file.exists(f[1])) setwd(dirname(normalizePath(f[1])))
+})
+if (!file.exists("rag_config.r"))
+  stop("rag_config.r not found in ", getwd(), ". Pull the latest code (git pull) and run this ",
+       "script from the repository root.", call. = FALSE)
 source("rag_config.r")
 
 if (!nzchar(Sys.getenv("GEMINI_API_KEY")) && nzchar(Sys.getenv("GOOGLE_API_KEY")))
