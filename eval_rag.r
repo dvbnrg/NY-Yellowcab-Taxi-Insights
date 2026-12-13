@@ -69,6 +69,16 @@ if (!file.exists(kb_files[["dave"]]))
 kb_files <- kb_files[file.exists(kb_files)]
 kb_text <- vapply(kb_files, function(f) paste(readLines(f, warn = FALSE), collapse = "\n"), character(1))
 
+# Distance for each vss row, smaller = closer. Column names differ across ragnar
+# versions: newer ones return `cosine_distance`, older ones `metric_name`/`metric_value`.
+# If neither is there, keep ragnar's own order (it already returns best first).
+vss_distance <- function(vss) {
+  d <- if (!is.null(vss[["cosine_distance"]])) vss$cosine_distance else vss[["metric_value"]]
+  if (is.null(d)) return(seq_len(nrow(vss)))
+  d <- vapply(d, function(x) min(unlist(x)), numeric(1))  # list column after deoverlap
+  if (!is.null(vss[["metric_name"]]) && grepl("similarity", vss$metric_name[1])) -d else d
+}
+
 # Numbers in a text: "200,004" -> 200004, "$3.67" -> 3.67, "25.1%" -> 25.1. List markers
 # ("1. ") are dropped so a numbered answer does not count as quoting 1, 2, 3.
 numbers_in <- function(x) {
@@ -126,7 +136,7 @@ rows <- lapply(seq_len(nrow(tests)), function(i) {
     hyb <- ragnar_retrieve(store, t$question, top_k = rag_top_k)
     hit <- any(grepl(t$expected, hyb$text, fixed = TRUE))
     vss <- ragnar_retrieve_vss(store, t$question, top_k = rag_top_k)
-    vss <- vss[order(vss$cosine_distance), ]
+    vss <- vss[order(vss_distance(vss)), ]
     rank <- match(TRUE, grepl(t$expected, vss$text, fixed = TRUE))
     rr <- if (is.na(rank)) 0 else 1 / rank
   }
